@@ -27,7 +27,7 @@
     {
       "binding": "DB",
       "database_name": "insta_flow_db",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "08e405c4-9be5-479c-8c26-1399caed67e3",
       "migrations_dir": "migrations"
     }
   ]
