@@ -1,9 +1,31 @@
 export type TriggerType = "comment" | "dm" | "story_reply";
 export type MatchMode = "contains" | "exact" | "regex" | "any";
 export type LogStatus = "sent" | "simulated" | "skipped" | "cooldown" | "failed";
+export type UserRole = "admin" | "customer";
+export type UserPlan = "starter" | "pro" | "agency";
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  businessName: string;
+  role: UserRole;
+  plan: UserPlan;
+  webhookKey: string;
+  createdAt: string;
+}
+
+export interface AdminCustomerSummary extends AuthUser {
+  igUsername: string;
+  igConnected: boolean;
+  automationMode: "live" | "dry_run";
+  ruleCount: number;
+  eventCount: number;
+}
 
 export interface AutomationRule {
   id: string;
+  userId: string;
   name: string;
   description: string;
   triggerType: TriggerType;
@@ -45,6 +67,7 @@ export interface CreateRuleInput {
 
 export interface AutomationLog {
   id: string;
+  userId: string;
   ruleId: string | null;
   ruleName: string | null;
   eventType: TriggerType;
@@ -98,6 +121,9 @@ export interface PublicSettings {
   metaVerifyTokenPreview: string;
   metaAppSecretConfigured: boolean;
   igAccessTokenConfigured: boolean;
-  dashboardAuthRequired: boolean;
+  oauthAvailable: boolean;
+  onboardingCompleted: boolean;
+  webhookKey: string;
   webhookPath: string;
+  sharedWebhookPath: string;
 }

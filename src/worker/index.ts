@@ -1,29 +1,86 @@
-import { Hono } from "hono";
-import type { CreateRuleInput, TriggerType } from "../shared/types";
+import { Hono, type Context } from "hono";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import type {
+  AuthUser,
+  CreateRuleInput,
+  TriggerType,
+  UserPlan,
+  UserRole,
+} from "../shared/types";
 import {
+  clearLogs,
   createRule,
+  createSession,
+  createUserAccount,
   deleteRule,
+  deleteSession,
+  findAnyUserByVerifyToken,
+  findUserByIgAccountId,
   getOverviewStats,
   getRuleById,
-  getSettingsMap,
+  getUserBySessionToken,
+  getUserByWebhookKey,
+  getUserRowByEmail,
+  getUserSettingsMap,
   listContacts,
+  listCustomersForAdmin,
   listLogs,
   listRules,
-  resolveRuntimeConfig,
-  setSettings,
+  resolveUserRuntimeConfig,
+  setUserSettings,
   toPublicSettings,
+  updateCustomerAccount,
   updateRule,
   type WorkerEnv,
 } from "./lib/db";
-import { fetchInstagramMedia, verifyInstagramConnection } from "./lib/instagram";
+import {
+  exchangeInstagramOAuthCode,
+  fetchInstagramMedia,
+  verifyInstagramConnection,
+} from "./lib/instagram";
 import { parseMetaWebhookEvents, processIncomingEvent } from "./lib/processor";
-import { timingSafeEqualStrings, verifyMetaSignature } from "./lib/security";
+import {
+  timingSafeEqualStrings,
+  verifyMetaSignature,
+  verifyPassword,
+} from "./lib/security";
 
-const app = new Hono<{ Bindings: WorkerEnv }>();
+const SESSION_COOKIE = "instaflow_session";
 
-/**
- * Health check endpoint (unauthenticated).
- */
+type AppVariables = {
+  user: AuthUser;
+};
+
+const app = new Hono<{ Bindings: WorkerEnv; Variables: AppVariables }>();
+
+function extractSessionToken(c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>): string {
+  const cookieToken = getCookie(c, SESSION_COOKIE);
+  if (cookieToken) return cookieToken;
+  const auth = c.req.header("authorization") || "";
+  if (auth.toLowerCase().startsWith("bearer ")) {
+    return auth.slice(7).trim();
+  }
+  return "";
+}
+
+function setSessionCookie(
+  c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>,
+  rawToken: string
+) {
+  const isHttps = new URL(c.req.url).protocol === "https:";
+  setCookie(c, SESSION_COOKIE, rawToken, {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: "Lax",
+    path: "/",
+    maxAge: 14 * 24 * 60 * 60,
+  });
+}
+
+// ==========================================
+// Public Health & Auth Endpoints
+// ==========================================
+
 app.get("/api/health", async (c) => {
   try {
     await c.env.DB.prepare("SELECT 1 as ok").first();
@@ -39,73 +96,141 @@ app.get("/api/health", async (c) => {
   }
 });
 
-/**
- * Auth status & login endpoints for protecting dashboard API routes when DASHBOARD_ADMIN_KEY is set.
- */
-app.get("/api/auth/status", async (c) => {
-  const dbSettings = await getSettingsMap(c.env.DB);
-  const cfg = resolveRuntimeConfig(c.env, dbSettings);
-  const authHeader = c.req.header("x-admin-key") || "";
-  const authenticated =
-    !cfg.dashboardAdminKey || timingSafeEqualStrings(authHeader, cfg.dashboardAdminKey);
+app.get("/api/auth/me", async (c) => {
+  const token = extractSessionToken(c);
+  const user = await getUserBySessionToken(c.env.DB, token);
+  return c.json({ user });
+});
 
-  return c.json({
-    authRequired: Boolean(cfg.dashboardAdminKey),
-    authenticated,
+app.post("/api/auth/register", async (c) => {
+  const body = (await c.req.json().catch(() => null)) as {
+    email?: string;
+    name?: string;
+    businessName?: string;
+    password?: string;
+  } | null;
+
+  const email = body?.email?.trim().toLowerCase() ?? "";
+  const name = body?.name?.trim() ?? "";
+  const password = body?.password ?? "";
+
+  if (!email || !email.includes("@")) {
+    return c.json({ error: "Please enter a valid email address." }, 400);
+  }
+  if (!name) {
+    return c.json({ error: "Please enter your name." }, 400);
+  }
+  if (password.length < 6) {
+    return c.json({ error: "Password must be at least 6 characters." }, 400);
+  }
+
+  const existing = await getUserRowByEmail(c.env.DB, email);
+  if (existing) {
+    return c.json({ error: "An account with this email already exists." }, 409);
+  }
+
+  const user = await createUserAccount(c.env.DB, {
+    email,
+    name,
+    businessName: body?.businessName,
+    password,
   });
+
+  const session = await createSession(c.env.DB, user.id);
+  setSessionCookie(c, session.rawToken);
+
+  return c.json({ user, token: session.rawToken }, 201);
 });
 
 app.post("/api/auth/login", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as { adminKey?: string };
-  const dbSettings = await getSettingsMap(c.env.DB);
-  const cfg = resolveRuntimeConfig(c.env, dbSettings);
+  const body = (await c.req.json().catch(() => null)) as {
+    email?: string;
+    password?: string;
+  } | null;
 
-  if (!cfg.dashboardAdminKey) {
-    return c.json({ ok: true, authRequired: false });
+  const email = body?.email?.trim().toLowerCase() ?? "";
+  const password = body?.password ?? "";
+
+  if (!email || !password) {
+    return c.json({ error: "Email and password are required." }, 400);
   }
 
-  const provided = body.adminKey ?? "";
-  if (!timingSafeEqualStrings(provided, cfg.dashboardAdminKey)) {
-    return c.json({ ok: false, error: "Invalid admin access key." }, 401);
+  const userRow = await getUserRowByEmail(c.env.DB, email);
+  if (!userRow) {
+    return c.json({ error: "Invalid email or password." }, 401);
   }
 
-  return c.json({ ok: true, authRequired: true });
+  const valid = await verifyPassword(password, userRow.password_hash);
+  if (!valid) {
+    return c.json({ error: "Invalid email or password." }, 401);
+  }
+
+  const user: AuthUser = {
+    id: userRow.id,
+    email: userRow.email,
+    name: userRow.name,
+    businessName: userRow.business_name,
+    role: userRow.role,
+    plan: userRow.plan,
+    webhookKey: userRow.webhook_key,
+    createdAt: userRow.created_at,
+  };
+
+  const session = await createSession(c.env.DB, user.id);
+  setSessionCookie(c, session.rawToken);
+
+  return c.json({ user, token: session.rawToken });
 });
 
-/**
- * Meta Instagram Webhook Verification Handshake (GET /api/webhooks/instagram)
- */
-app.get("/api/webhooks/instagram", async (c) => {
+app.post("/api/auth/logout", async (c) => {
+  const token = extractSessionToken(c);
+  if (token) {
+    await deleteSession(c.env.DB, token);
+  }
+  deleteCookie(c, SESSION_COOKIE, { path: "/" });
+  return c.json({ ok: true });
+});
+
+// ==========================================
+// Meta Webhooks (Per-Customer & Shared SaaS)
+// ==========================================
+
+app.get("/api/webhooks/instagram/:webhookKey", async (c) => {
+  const webhookKey = c.req.param("webhookKey");
   const mode = c.req.query("hub.mode");
   const token = c.req.query("hub.verify_token") ?? "";
   const challenge = c.req.query("hub.challenge") ?? "";
 
-  const dbSettings = await getSettingsMap(c.env.DB);
-  const cfg = resolveRuntimeConfig(c.env, dbSettings);
+  const user = await getUserByWebhookKey(c.env.DB, webhookKey);
+  if (!user) {
+    return c.json({ error: "Unknown webhook key" }, 404);
+  }
+
+  const settings = await getUserSettingsMap(c.env.DB, user.id);
+  const cfg = resolveUserRuntimeConfig(c.env, settings);
 
   if (mode === "subscribe" && timingSafeEqualStrings(token, cfg.metaVerifyToken)) {
-    console.log(JSON.stringify({ message: "meta webhook verified" }));
     return c.text(challenge, 200);
   }
 
-  console.error(JSON.stringify({ message: "meta webhook verification rejected", mode }));
   return c.json({ error: "Verification failed" }, 403);
 });
 
-/**
- * Meta Instagram Webhook Event Receiver (POST /api/webhooks/instagram)
- */
-app.post("/api/webhooks/instagram", async (c) => {
+app.post("/api/webhooks/instagram/:webhookKey", async (c) => {
+  const webhookKey = c.req.param("webhookKey");
+  const user = await getUserByWebhookKey(c.env.DB, webhookKey);
+  if (!user) {
+    return c.json({ error: "Unknown webhook key" }, 404);
+  }
+
   const rawBody = await c.req.text();
   const signature = c.req.header("x-hub-signature-256") ?? null;
-
-  const dbSettings = await getSettingsMap(c.env.DB);
-  const cfg = resolveRuntimeConfig(c.env, dbSettings);
+  const settings = await getUserSettingsMap(c.env.DB, user.id);
+  const cfg = resolveUserRuntimeConfig(c.env, settings);
 
   if (cfg.metaAppSecret) {
     const validSig = await verifyMetaSignature(rawBody, signature, cfg.metaAppSecret);
     if (!validSig) {
-      console.error(JSON.stringify({ message: "invalid meta webhook signature" }));
       return c.json({ error: "Invalid signature" }, 401);
     }
   }
@@ -126,82 +251,306 @@ app.post("/api/webhooks/instagram", async (c) => {
     for (const event of events) {
       await processIncomingEvent({
         db: c.env.DB,
+        userId: user.id,
         config: cfg,
         event,
       });
     }
   };
 
-  // Acknowledge fast to Meta while ensuring async completion via executionCtx.waitUntil when available
   try {
     c.executionCtx.waitUntil(runWork());
   } catch {
     await runWork();
   }
 
-  console.log(
-    JSON.stringify({
-      message: "meta webhook accepted",
-      eventCount: events.length,
-    })
+  return c.json({ received: true, eventsQueued: events.length }, 200);
+});
+
+// Shared platform webhook URL: auto-routes incoming events by entry.id -> ig_account_id
+app.get("/api/webhooks/instagram", async (c) => {
+  const mode = c.req.query("hub.mode");
+  const token = c.req.query("hub.verify_token") ?? "";
+  const challenge = c.req.query("hub.challenge") ?? "";
+
+  const globalToken = c.env.META_VERIFY_TOKEN || "instaflow_verify_token";
+  const matchesGlobal = timingSafeEqualStrings(token, globalToken);
+  const matchesCustomer = matchesGlobal
+    ? true
+    : await findAnyUserByVerifyToken(c.env.DB, token);
+
+  if (mode === "subscribe" && matchesCustomer) {
+    return c.text(challenge, 200);
+  }
+
+  return c.json({ error: "Verification failed" }, 403);
+});
+
+app.post("/api/webhooks/instagram", async (c) => {
+  const rawBody = await c.req.text();
+  const signature = c.req.header("x-hub-signature-256") ?? null;
+
+  if (c.env.META_APP_SECRET) {
+    const validSig = await verifyMetaSignature(rawBody, signature, c.env.META_APP_SECRET);
+    if (!validSig) {
+      return c.json({ error: "Invalid signature" }, 401);
+    }
+  }
+
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(rawBody);
+  } catch {
+    return c.json({ error: "Invalid JSON payload" }, 400);
+  }
+
+  const events = parseMetaWebhookEvents(
+    parsedBody as Parameters<typeof parseMetaWebhookEvents>[0],
+    ""
   );
+
+  const runWork = async () => {
+    for (const event of events) {
+      if (!event.entryId) continue;
+      const tenant = await findUserByIgAccountId(c.env.DB, event.entryId);
+      if (!tenant) continue;
+      if (event.igUserId === event.entryId) continue;
+
+      const settings = await getUserSettingsMap(c.env.DB, tenant.id);
+      const cfg = resolveUserRuntimeConfig(c.env, settings);
+
+      await processIncomingEvent({
+        db: c.env.DB,
+        userId: tenant.id,
+        config: cfg,
+        event,
+      });
+    }
+  };
+
+  try {
+    c.executionCtx.waitUntil(runWork());
+  } catch {
+    await runWork();
+  }
 
   return c.json({ received: true, eventsQueued: events.length }, 200);
 });
 
-/**
- * Middleware protecting all dashboard API endpoints below.
- */
+// ==========================================
+// 1-Click Instagram OAuth Callback (Browser Redirect)
+// ==========================================
+
+app.get("/api/oauth/instagram/callback", async (c) => {
+  const code = c.req.query("code");
+  const state = c.req.query("state");
+  const oauthError = c.req.query("error_description") || c.req.query("error");
+
+  if (oauthError) {
+    return c.redirect(`/?oauth_error=${encodeURIComponent(oauthError)}`);
+  }
+  if (!code || !state) {
+    return c.redirect("/?oauth_error=Missing+OAuth+code");
+  }
+
+  const token = extractSessionToken(c);
+  const user = await getUserBySessionToken(c.env.DB, token);
+  if (!user || !timingSafeEqualStrings(state, user.id)) {
+    return c.redirect("/?oauth_error=Session+expired.+Please+log+in+again.");
+  }
+
+  if (!c.env.META_APP_ID || !c.env.META_APP_SECRET) {
+    return c.redirect("/?oauth_error=Platform+OAuth+is+not+configured");
+  }
+
+  try {
+    const origin = new URL(c.req.url).origin;
+    const redirectUri = `${origin}/api/oauth/instagram/callback`;
+    const exchanged = await exchangeInstagramOAuthCode({
+      clientId: c.env.META_APP_ID,
+      clientSecret: c.env.META_APP_SECRET,
+      redirectUri,
+      code,
+    });
+
+    const profile = await verifyInstagramConnection({
+      accessToken: exchanged.accessToken,
+      apiVersion: c.env.META_GRAPH_API_VERSION || "v22.0",
+      igAccountId: exchanged.userId,
+    });
+
+    await setUserSettings(c.env.DB, user.id, {
+      ig_access_token: exchanged.accessToken,
+      ig_account_id: profile.id || exchanged.userId,
+      ...(profile.username ? { ig_username: profile.username } : {}),
+    });
+
+    return c.redirect("/?connected=1");
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "OAuth failed";
+    return c.redirect(`/?oauth_error=${encodeURIComponent(msg)}`);
+  }
+});
+
+// ==========================================
+// Authenticated Customer SaaS Routes
+// ==========================================
+
 app.use("/api/*", async (c, next) => {
   const path = c.req.path;
   if (
     path === "/api/health" ||
-    path === "/api/auth/status" ||
-    path === "/api/auth/login" ||
-    path === "/api/webhooks/instagram"
+    path.startsWith("/api/auth/") ||
+    path.startsWith("/api/webhooks/instagram") ||
+    path === "/api/oauth/instagram/callback"
   ) {
     return next();
   }
 
-  const dbSettings = await getSettingsMap(c.env.DB);
-  const cfg = resolveRuntimeConfig(c.env, dbSettings);
-
-  if (cfg.dashboardAdminKey) {
-    const provided = c.req.header("x-admin-key") ?? "";
-    if (!timingSafeEqualStrings(provided, cfg.dashboardAdminKey)) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
+  const token = extractSessionToken(c);
+  const user = await getUserBySessionToken(c.env.DB, token);
+  if (!user) {
+    return c.json({ error: "Authentication required" }, 401);
   }
 
+  c.set("user", user);
   await next();
 });
 
+app.get("/api/oauth/instagram/start", async (c) => {
+  const user = c.get("user");
+  if (!c.env.META_APP_ID || !c.env.META_APP_SECRET) {
+    return c.json(
+      {
+        error:
+          "1-click Meta OAuth is not enabled on this server yet. Use Quick Paste Token below.",
+      },
+      400
+    );
+  }
+
+  const origin = new URL(c.req.url).origin;
+  const redirectUri = `${origin}/api/oauth/instagram/callback`;
+  const authUrl = new URL("https://www.instagram.com/oauth/authorize");
+  authUrl.searchParams.set("enable_fb_login", "0");
+  authUrl.searchParams.set("force_authentication", "1");
+  authUrl.searchParams.set("client_id", c.env.META_APP_ID);
+  authUrl.searchParams.set("redirect_uri", redirectUri);
+  authUrl.searchParams.set("response_type", "code");
+  authUrl.searchParams.set(
+    "scope",
+    "instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments"
+  );
+  authUrl.searchParams.set("state", user.id);
+
+  return c.json({ url: authUrl.toString() });
+});
+
+/**
+ * Easy 1-Paste Instagram Connection: customer pastes ONLY their token,
+ * and InstaFlow auto-discovers their Account ID and @username automatically.
+ */
+app.post("/api/instagram/quick-connect", async (c) => {
+  const user = c.get("user");
+  const body = (await c.req.json().catch(() => null)) as {
+    accessToken?: string;
+    igAccountId?: string;
+  } | null;
+
+  const accessToken = body?.accessToken?.trim() ?? "";
+  if (!accessToken) {
+    return c.json({ error: "Please paste your Instagram Access Token." }, 400);
+  }
+
+  try {
+    const profile = await verifyInstagramConnection({
+      accessToken,
+      apiVersion: c.env.META_GRAPH_API_VERSION || "v22.0",
+      igAccountId: body?.igAccountId?.trim() || "",
+    });
+
+    await setUserSettings(c.env.DB, user.id, {
+      ig_access_token: accessToken,
+      ig_account_id: profile.id,
+      ...(profile.username ? { ig_username: profile.username } : {}),
+    });
+
+    return c.json({ ok: true, account: profile });
+  } catch (err) {
+    return c.json(
+      {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : "Could not verify that token with Meta.",
+      },
+      400
+    );
+  }
+});
+
+app.post("/api/onboarding/complete", async (c) => {
+  const user = c.get("user");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    goLive?: boolean;
+    ctaUrl?: string;
+  };
+
+  const updates: Record<string, string> = {
+    onboarding_completed: "true",
+  };
+  if (body.goLive) {
+    updates.automation_mode = "live";
+  }
+
+  await setUserSettings(c.env.DB, user.id, updates);
+
+  if (body.ctaUrl?.trim()) {
+    const rules = await listRules(c.env.DB, user.id);
+    if (rules[0]) {
+      await updateRule(c.env.DB, user.id, rules[0].id, {
+        dmCtaUrl: body.ctaUrl.trim(),
+        isActive: true,
+      });
+    }
+  }
+
+  const settings = await getUserSettingsMap(c.env.DB, user.id);
+  const cfg = resolveUserRuntimeConfig(c.env, settings);
+  return c.json(toPublicSettings(c.env, user, cfg));
+});
+
 app.get("/api/stats", async (c) => {
-  const stats = await getOverviewStats(c.env.DB);
+  const user = c.get("user");
+  const stats = await getOverviewStats(c.env.DB, user.id);
   return c.json(stats);
 });
 
 app.get("/api/rules", async (c) => {
-  const rules = await listRules(c.env.DB);
+  const user = c.get("user");
+  const rules = await listRules(c.env.DB, user.id);
   return c.json({ rules });
 });
 
 app.post("/api/rules", async (c) => {
+  const user = c.get("user");
   const body = (await c.req.json().catch(() => null)) as CreateRuleInput | null;
   if (!body || !body.name?.trim() || !body.dmMessage?.trim()) {
     return c.json({ error: "Rule name and DM message are required." }, 400);
   }
-  const rule = await createRule(c.env.DB, body);
+  const rule = await createRule(c.env.DB, user.id, body);
   return c.json({ rule }, 201);
 });
 
 app.patch("/api/rules/:id", async (c) => {
+  const user = c.get("user");
   const id = c.req.param("id");
   const patch = (await c.req.json().catch(() => null)) as Partial<CreateRuleInput> | null;
   if (!patch) {
     return c.json({ error: "Invalid update body." }, 400);
   }
-  const updated = await updateRule(c.env.DB, id, patch);
+  const updated = await updateRule(c.env.DB, user.id, id, patch);
   if (!updated) {
     return c.json({ error: "Rule not found." }, 404);
   }
@@ -209,11 +558,12 @@ app.patch("/api/rules/:id", async (c) => {
 });
 
 app.post("/api/rules/:id/duplicate", async (c) => {
-  const existing = await getRuleById(c.env.DB, c.req.param("id"));
+  const user = c.get("user");
+  const existing = await getRuleById(c.env.DB, user.id, c.req.param("id"));
   if (!existing) {
     return c.json({ error: "Rule not found." }, 404);
   }
-  const copy = await createRule(c.env.DB, {
+  const copy = await createRule(c.env.DB, user.id, {
     name: `${existing.name} (Copy)`,
     description: existing.description,
     triggerType: existing.triggerType,
@@ -234,7 +584,8 @@ app.post("/api/rules/:id/duplicate", async (c) => {
 });
 
 app.delete("/api/rules/:id", async (c) => {
-  const deleted = await deleteRule(c.env.DB, c.req.param("id"));
+  const user = c.get("user");
+  const deleted = await deleteRule(c.env.DB, user.id, c.req.param("id"));
   if (!deleted) {
     return c.json({ error: "Rule not found." }, 404);
   }
@@ -242,7 +593,8 @@ app.delete("/api/rules/:id", async (c) => {
 });
 
 app.get("/api/logs", async (c) => {
-  const logs = await listLogs(c.env.DB, {
+  const user = c.get("user");
+  const logs = await listLogs(c.env.DB, user.id, {
     limit: Number(c.req.query("limit") ?? 60),
     status: c.req.query("status"),
     eventType: c.req.query("eventType"),
@@ -252,20 +604,19 @@ app.get("/api/logs", async (c) => {
 });
 
 app.delete("/api/logs", async (c) => {
-  await c.env.DB.prepare("DELETE FROM automation_logs").run();
-  await c.env.DB.prepare("DELETE FROM cooldowns").run();
+  const user = c.get("user");
+  await clearLogs(c.env.DB, user.id);
   return c.json({ ok: true });
 });
 
 app.get("/api/contacts", async (c) => {
-  const contacts = await listContacts(c.env.DB, c.req.query("search"));
+  const user = c.get("user");
+  const contacts = await listContacts(c.env.DB, user.id, c.req.query("search"));
   return c.json({ contacts });
 });
 
-/**
- * Live Webhook Simulator endpoint for testing rules end-to-end without Meta webhooks.
- */
 app.post("/api/simulate", async (c) => {
+  const user = c.get("user");
   const body = (await c.req.json().catch(() => null)) as {
     eventType?: TriggerType;
     username?: string;
@@ -285,14 +636,17 @@ app.post("/api/simulate", async (c) => {
   const igUserId = body.igUserId?.trim() || `sim_${username.toLowerCase()}`;
 
   if (body.bypassCooldown) {
-    await c.env.DB.prepare("DELETE FROM cooldowns WHERE ig_user_id = ?").bind(igUserId).run();
+    await c.env.DB.prepare("DELETE FROM cooldowns WHERE user_id = ? AND ig_user_id = ?")
+      .bind(user.id, igUserId)
+      .run();
   }
 
-  const dbSettings = await getSettingsMap(c.env.DB);
-  const cfg = resolveRuntimeConfig(c.env, dbSettings);
+  const dbSettings = await getUserSettingsMap(c.env.DB, user.id);
+  const cfg = resolveUserRuntimeConfig(c.env, dbSettings);
 
   const log = await processIncomingEvent({
     db: c.env.DB,
+    userId: user.id,
     config: cfg,
     forceSimulate: true,
     event: {
@@ -301,7 +655,8 @@ app.post("/api/simulate", async (c) => {
       username,
       text: body.text.trim(),
       mediaId: body.mediaId?.trim() || "17999999999999999",
-      commentId: eventType === "comment" ? `sim_comment_${crypto.randomUUID().slice(0, 6)}` : null,
+      commentId:
+        eventType === "comment" ? `sim_comment_${crypto.randomUUID().slice(0, 6)}` : null,
       rawPayload: { simulated: true, ...body },
     },
   });
@@ -310,12 +665,14 @@ app.post("/api/simulate", async (c) => {
 });
 
 app.get("/api/settings", async (c) => {
-  const dbSettings = await getSettingsMap(c.env.DB);
-  const cfg = resolveRuntimeConfig(c.env, dbSettings);
-  return c.json(toPublicSettings(cfg));
+  const user = c.get("user");
+  const dbSettings = await getUserSettingsMap(c.env.DB, user.id);
+  const cfg = resolveUserRuntimeConfig(c.env, dbSettings);
+  return c.json(toPublicSettings(c.env, user, cfg));
 });
 
 app.put("/api/settings", async (c) => {
+  const user = c.get("user");
   const body = (await c.req.json().catch(() => null)) as {
     automationMode?: "live" | "dry_run";
     igAccountId?: string;
@@ -323,7 +680,7 @@ app.put("/api/settings", async (c) => {
     metaVerifyToken?: string;
     metaAppSecret?: string;
     igAccessToken?: string;
-    dashboardAdminKey?: string;
+    onboardingCompleted?: boolean;
   } | null;
 
   if (!body) {
@@ -339,26 +696,24 @@ app.put("/api/settings", async (c) => {
   if (body.metaVerifyToken?.trim()) updates.meta_verify_token = body.metaVerifyToken.trim();
   if (body.metaAppSecret?.trim()) updates.meta_app_secret = body.metaAppSecret.trim();
   if (body.igAccessToken?.trim()) updates.ig_access_token = body.igAccessToken.trim();
-  if (body.dashboardAdminKey !== undefined && body.dashboardAdminKey.trim()) {
-    updates.dashboard_admin_key = body.dashboardAdminKey.trim();
+  if (body.onboardingCompleted !== undefined) {
+    updates.onboarding_completed = body.onboardingCompleted ? "true" : "false";
   }
 
-  await setSettings(c.env.DB, updates);
-  const dbSettings = await getSettingsMap(c.env.DB);
-  const cfg = resolveRuntimeConfig(c.env, dbSettings);
+  await setUserSettings(c.env.DB, user.id, updates);
+  const dbSettings = await getUserSettingsMap(c.env.DB, user.id);
+  const cfg = resolveUserRuntimeConfig(c.env, dbSettings);
 
-  return c.json(toPublicSettings(cfg));
+  return c.json(toPublicSettings(c.env, user, cfg));
 });
 
 app.post("/api/instagram/test", async (c) => {
-  const dbSettings = await getSettingsMap(c.env.DB);
-  const cfg = resolveRuntimeConfig(c.env, dbSettings);
+  const user = c.get("user");
+  const dbSettings = await getUserSettingsMap(c.env.DB, user.id);
+  const cfg = resolveUserRuntimeConfig(c.env, dbSettings);
 
   if (!cfg.igAccessToken) {
-    return c.json(
-      { ok: false, error: "No Instagram Access Token configured yet." },
-      400
-    );
+    return c.json({ ok: false, error: "No Instagram Access Token configured yet." }, 400);
   }
 
   try {
@@ -368,7 +723,7 @@ app.post("/api/instagram/test", async (c) => {
       igAccountId: cfg.igAccountId,
     });
 
-    await setSettings(c.env.DB, {
+    await setUserSettings(c.env.DB, user.id, {
       ig_account_id: account.id,
       ...(account.username ? { ig_username: account.username } : {}),
     });
@@ -383,8 +738,9 @@ app.post("/api/instagram/test", async (c) => {
 });
 
 app.get("/api/instagram/media", async (c) => {
-  const dbSettings = await getSettingsMap(c.env.DB);
-  const cfg = resolveRuntimeConfig(c.env, dbSettings);
+  const user = c.get("user");
+  const dbSettings = await getUserSettingsMap(c.env.DB, user.id);
+  const cfg = resolveUserRuntimeConfig(c.env, dbSettings);
 
   if (!cfg.igAccessToken) {
     return c.json({ media: [], connected: false });
@@ -407,6 +763,41 @@ app.get("/api/instagram/media", async (c) => {
       400
     );
   }
+});
+
+// ==========================================
+// SaaS Owner Admin Endpoints
+// ==========================================
+
+app.get("/api/admin/customers", async (c) => {
+  const user = c.get("user");
+  if (user.role !== "admin") {
+    return c.json({ error: "Admin access required" }, 403);
+  }
+  const customers = await listCustomersForAdmin(c.env.DB);
+  return c.json({ customers });
+});
+
+app.patch("/api/admin/customers/:id", async (c) => {
+  const user = c.get("user");
+  if (user.role !== "admin") {
+    return c.json({ error: "Admin access required" }, 403);
+  }
+  const targetId = c.req.param("id");
+  const body = (await c.req.json().catch(() => null)) as {
+    plan?: UserPlan;
+    role?: UserRole;
+  } | null;
+
+  if (!body) {
+    return c.json({ error: "Invalid update payload" }, 400);
+  }
+
+  const updated = await updateCustomerAccount(c.env.DB, targetId, body);
+  if (!updated) {
+    return c.json({ error: "Customer not found" }, 404);
+  }
+  return c.json({ customer: updated });
 });
 
 app.notFound((c) => {

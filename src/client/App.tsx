@@ -2,28 +2,33 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   Activity,
   Bot,
+  Building2,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Edit3,
   ExternalLink,
   Filter,
   Instagram,
-  KeyRound,
   LayoutDashboard,
+  LogOut,
   MessageCircle,
   Play,
   Plus,
   RefreshCw,
+  Rocket,
   Search,
   Send,
   Settings as SettingsIcon,
-  ShieldCheck,
   Sparkles,
   Trash2,
   Users,
   Zap,
 } from "lucide-react";
 import type {
+  AdminCustomerSummary,
+  AuthUser,
   AutomationLog,
   AutomationRule,
   Contact,
@@ -31,12 +36,23 @@ import type {
   OverviewStats,
   PublicSettings,
   TriggerType,
+  UserPlan,
 } from "../shared/types";
-import { api, getStoredAdminKey, setStoredAdminKey } from "./api";
+import { api } from "./api";
+import { AuthScreen } from "./components/AuthScreen";
+import { QuickSetupWizard } from "./components/QuickSetupWizard";
 import { RuleModal } from "./components/RuleModal";
 import { SimulatorPanel } from "./components/SimulatorPanel";
 
-type TabId = "overview" | "rules" | "simulator" | "logs" | "contacts" | "settings";
+type TabId =
+  | "setup"
+  | "overview"
+  | "rules"
+  | "simulator"
+  | "logs"
+  | "contacts"
+  | "settings"
+  | "admin";
 
 const STATUS_BADGE: Record<string, string> = {
   sent: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
@@ -53,17 +69,16 @@ const TRIGGER_LABEL: Record<TriggerType, string> = {
 };
 
 export default function App() {
-  const [tab, setTab] = useState<TabId>("overview");
+  const [user, setUser] = useState<AuthUser | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
-  const [authenticated, setAuthenticated] = useState(true);
-  const [loginInput, setLoginInput] = useState("");
-  const [loginError, setLoginError] = useState<string | null>(null);
+  const [tab, setTab] = useState<TabId>("overview");
 
   const [stats, setStats] = useState<OverviewStats | null>(null);
   const [rules, setRules] = useState<AutomationRule[]>([]);
   const [logs, setLogs] = useState<AutomationLog[]>([]);
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [settings, setSettings] = useState<PublicSettings | null>(null);
+  const [customers, setCustomers] = useState<AdminCustomerSummary[]>([]);
 
   const [loading, setLoading] = useState(true);
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -81,6 +96,7 @@ export default function App() {
   const [contactSearch, setContactSearch] = useState("");
 
   // Settings form state
+  const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
   const [settingsForm, setSettingsForm] = useState({
     automationMode: "dry_run" as "live" | "dry_run",
     igAccountId: "",
@@ -88,72 +104,93 @@ export default function App() {
     metaVerifyToken: "",
     metaAppSecret: "",
     igAccessToken: "",
-    dashboardAdminKey: "",
   });
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const [testingIg, setTestingIg] = useState(false);
 
-  const loadAll = useCallback(async () => {
-    setBannerError(null);
-    try {
-      const [statsRes, rulesRes, logsRes, contactsRes, settingsRes] =
-        await Promise.all([
-          api.getStats(),
-          api.listRules(),
-          api.listLogs({ status: logStatus, eventType: logType, search: logSearch }),
-          api.listContacts(contactSearch),
-          api.getSettings(),
-        ]);
+  const loadAll = useCallback(
+    async (activeUser: AuthUser | null) => {
+      if (!activeUser) return;
+      setBannerError(null);
+      try {
+        const [statsRes, rulesRes, logsRes, contactsRes, settingsRes] =
+          await Promise.all([
+            api.getStats(),
+            api.listRules(),
+            api.listLogs({ status: logStatus, eventType: logType, search: logSearch }),
+            api.listContacts(contactSearch),
+            api.getSettings(),
+          ]);
 
-      setStats(statsRes);
-      setRules(rulesRes.rules);
-      setLogs(logsRes.logs);
-      setContacts(contactsRes.contacts);
-      setSettings(settingsRes);
-      setSettingsForm((prev) => ({
-        ...prev,
-        automationMode: settingsRes.automationMode,
-        igAccountId: settingsRes.igAccountId,
-        igUsername: settingsRes.igUsername,
-      }));
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : "Failed to load dashboard data");
-    } finally {
-      setLoading(false);
-    }
-  }, [logStatus, logType, logSearch, contactSearch]);
+        setStats(statsRes);
+        setRules(rulesRes.rules);
+        setLogs(logsRes.logs);
+        setContacts(contactsRes.contacts);
+        setSettings(settingsRes);
+        setSettingsForm((prev) => ({
+          ...prev,
+          automationMode: settingsRes.automationMode,
+          igAccountId: settingsRes.igAccountId,
+          igUsername: settingsRes.igUsername,
+        }));
+
+        if (activeUser.role === "admin") {
+          const adminRes = await api.listCustomers();
+          setCustomers(adminRes.customers);
+        }
+      } catch (err) {
+        setBannerError(
+          err instanceof Error ? err.message : "Failed to load dashboard data"
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [logStatus, logType, logSearch, contactSearch]
+  );
 
   useEffect(() => {
     api
-      .authStatus()
+      .me()
       .then((res) => {
-        setAuthenticated(res.authenticated);
+        setUser(res.user);
         setAuthChecked(true);
-        if (res.authenticated) {
-          void loadAll();
+        if (res.user) {
+          void loadAll(res.user);
         } else {
           setLoading(false);
         }
       })
       .catch(() => {
         setAuthChecked(true);
-        void loadAll();
+        setLoading(false);
       });
   }, [loadAll]);
 
-  async function handleLogin(e: FormEvent) {
-    e.preventDefault();
-    setLoginError(null);
-    try {
-      await api.login(loginInput);
-      setStoredAdminKey(loginInput);
-      setAuthenticated(true);
-      setLoading(true);
-      await loadAll();
-    } catch (err) {
-      setLoginError(err instanceof Error ? err.message : "Invalid admin key");
+  // Auto-guide brand new customers to Quick Setup if onboarding isn't completed yet
+  useEffect(() => {
+    if (settings && !settings.onboardingCompleted && tab === "overview") {
+      setTab("setup");
     }
+  }, [settings]);
+
+  async function handleAuthenticated(nextUser: AuthUser) {
+    setUser(nextUser);
+    setLoading(true);
+    await loadAll(nextUser);
+    setTab("setup");
+  }
+
+  async function handleLogout() {
+    await api.logout().catch(() => undefined);
+    setUser(null);
+    setSettings(null);
+    setRules([]);
+    setLogs([]);
+    setContacts([]);
+    setStats(null);
+    setCustomers([]);
   }
 
   async function handleSaveRule(input: CreateRuleInput, existingId?: string) {
@@ -162,22 +199,22 @@ export default function App() {
     } else {
       await api.createRule(input);
     }
-    await loadAll();
+    await loadAll(user);
   }
 
   async function handleToggleRule(rule: AutomationRule) {
     await api.updateRule(rule.id, { isActive: !rule.isActive });
-    await loadAll();
+    await loadAll(user);
   }
 
   async function handleDuplicateRule(id: string) {
     await api.duplicateRule(id);
-    await loadAll();
+    await loadAll(user);
   }
 
   async function handleDeleteRule(id: string) {
     await api.deleteRule(id);
-    await loadAll();
+    await loadAll(user);
   }
 
   async function handleSaveSettings(e: FormEvent) {
@@ -187,19 +224,17 @@ export default function App() {
     try {
       const updated = await api.updateSettings(settingsForm);
       setSettings(updated);
-      if (settingsForm.dashboardAdminKey.trim()) {
-        setStoredAdminKey(settingsForm.dashboardAdminKey.trim());
-      }
       setSettingsForm((prev) => ({
         ...prev,
         metaVerifyToken: "",
         metaAppSecret: "",
         igAccessToken: "",
-        dashboardAdminKey: "",
       }));
-      setSettingsNotice("Settings saved to Cloudflare D1.");
+      setSettingsNotice("Settings saved.");
     } catch (err) {
-      setSettingsNotice(err instanceof Error ? err.message : "Failed to save settings");
+      setSettingsNotice(
+        err instanceof Error ? err.message : "Failed to save settings"
+      );
     } finally {
       setSavingSettings(false);
     }
@@ -213,21 +248,23 @@ export default function App() {
       setSettingsNotice(
         `Connected to @${res.account?.username || res.account?.name || res.account?.id}!`
       );
-      await loadAll();
+      await loadAll(user);
     } catch (err) {
-      setSettingsNotice(err instanceof Error ? err.message : "Connection test failed");
+      setSettingsNotice(
+        err instanceof Error ? err.message : "Connection test failed"
+      );
     } finally {
       setTestingIg(false);
     }
   }
 
-  const webhookUrl =
-    typeof window !== "undefined"
-      ? `${window.location.origin}/api/webhooks/instagram`
+  const customerWebhookUrl =
+    typeof window !== "undefined" && settings
+      ? `${window.location.origin}${settings.webhookPath}`
       : "/api/webhooks/instagram";
 
   function copyWebhookUrl() {
-    navigator.clipboard?.writeText(webhookUrl);
+    navigator.clipboard?.writeText(customerWebhookUrl);
     setCopiedWebhook(true);
     setTimeout(() => setCopiedWebhook(false), 1800);
   }
@@ -240,58 +277,24 @@ export default function App() {
     );
   }
 
-  if (!authenticated) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-950 p-4">
-        <form
-          onSubmit={handleLogin}
-          className="w-full max-w-sm space-y-4 rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl"
-        >
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-tr from-amber-500 via-fuchsia-500 to-violet-600 text-white">
-              <KeyRound className="h-5 w-5" />
-            </div>
-            <div>
-              <h1 className="text-lg font-semibold text-white">InstaFlow Dashboard</h1>
-              <p className="text-xs text-slate-400">Enter your admin access key</p>
-            </div>
-          </div>
-
-          {loginError && (
-            <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-              {loginError}
-            </div>
-          )}
-
-          <input
-            type="password"
-            value={loginInput}
-            onChange={(e) => setLoginInput(e.target.value)}
-            placeholder="Admin key..."
-            className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white outline-none focus:border-fuchsia-500"
-          />
-
-          <button
-            type="submit"
-            className="w-full rounded-xl bg-gradient-to-r from-fuchsia-600 to-violet-600 py-2.5 text-sm font-semibold text-white transition hover:brightness-110"
-          >
-            Unlock Dashboard
-          </button>
-        </form>
-      </div>
-    );
+  if (!user) {
+    return <AuthScreen onAuthenticated={(u) => void handleAuthenticated(u)} />;
   }
 
   const filteredRules =
     ruleFilter === "all" ? rules : rules.filter((r) => r.triggerType === ruleFilter);
 
   const navItems: Array<{ id: TabId; label: string; icon: typeof LayoutDashboard }> = [
+    { id: "setup", label: "Quick Setup", icon: Rocket },
     { id: "overview", label: "Overview", icon: LayoutDashboard },
     { id: "rules", label: "Automations", icon: Zap },
     { id: "simulator", label: "Simulator", icon: Play },
     { id: "logs", label: "Activity Logs", icon: Activity },
     { id: "contacts", label: "Contacts", icon: Users },
-    { id: "settings", label: "Meta Setup", icon: SettingsIcon },
+    { id: "settings", label: "Settings", icon: SettingsIcon },
+    ...(user.role === "admin"
+      ? [{ id: "admin" as const, label: "Customers", icon: Building2 }]
+      : []),
   ];
 
   return (
@@ -305,7 +308,9 @@ export default function App() {
             </div>
             <div>
               <div className="text-sm font-bold tracking-tight text-white">InstaFlow</div>
-              <div className="text-[11px] text-slate-400">DM &amp; Comment Engine</div>
+              <div className="truncate text-[11px] text-slate-400">
+                {user.businessName || user.name}
+              </div>
             </div>
           </div>
 
@@ -334,7 +339,7 @@ export default function App() {
 
         <div className="mt-6 hidden space-y-3 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 lg:block">
           <div className="flex items-center justify-between text-xs">
-            <span className="text-slate-400">Engine Mode</span>
+            <span className="text-slate-400">Mode</span>
             <span
               className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
                 settings?.automationMode === "live"
@@ -342,21 +347,35 @@ export default function App() {
                   : "bg-amber-500/15 text-amber-300"
               }`}
             >
-              {settings?.automationMode === "live" ? "LIVE" : "DRY RUN"}
+              {settings?.automationMode === "live" ? "LIVE" : "TEST MODE"}
             </span>
           </div>
+
           <div className="text-[11px] text-slate-400">
             {settings?.igAccessTokenConfigured ? (
               <span className="text-emerald-400">
-                IG Token configured{" "}
-                {settings.igUsername ? `(@${settings.igUsername})` : ""}
+                Connected {settings.igUsername ? `@${settings.igUsername}` : "Instagram"}
               </span>
             ) : (
-              <span>Add Meta token in Meta Setup to go live.</span>
+              <span>Not connected yet — open Quick Setup.</span>
             )}
           </div>
-          <div className="border-t border-slate-800 pt-2 text-[11px] text-slate-500">
-            Hosted on Cloudflare Workers + D1
+
+          <div className="flex items-center justify-between border-t border-slate-800 pt-2.5">
+            <div className="min-w-0">
+              <div className="truncate text-xs font-medium text-white">{user.name}</div>
+              <div className="text-[10px] uppercase tracking-wider text-fuchsia-300">
+                {user.plan} plan
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-white"
+              title="Sign Out"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
           </div>
         </div>
       </aside>
@@ -371,27 +390,14 @@ export default function App() {
                 {navItems.find((n) => n.id === tab)?.label}
               </h1>
               <p className="text-xs text-slate-400 sm:text-sm">
-                Automate Instagram post comments, story replies, and direct messages at the edge.
+                Welcome, {user.name}. Manage your Instagram DM &amp; Comment automations.
               </p>
             </div>
 
             <div className="flex items-center gap-2.5">
               <button
                 type="button"
-                onClick={copyWebhookUrl}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-700 hover:text-white"
-              >
-                {copiedWebhook ? (
-                  <Check className="h-3.5 w-3.5 text-emerald-400" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5 text-slate-400" />
-                )}
-                {copiedWebhook ? "Copied Webhook URL" : "Copy Webhook URL"}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void loadAll()}
+                onClick={() => void loadAll(user)}
                 className="rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-300 transition hover:border-slate-700 hover:text-white"
                 title="Refresh data"
               >
@@ -409,6 +415,14 @@ export default function App() {
                 <Plus className="h-4 w-4" />
                 New Rule
               </button>
+
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 lg:hidden"
+              >
+                <LogOut className="h-3.5 w-3.5" /> Sign Out
+              </button>
             </div>
           </div>
 
@@ -418,29 +432,41 @@ export default function App() {
             </div>
           )}
 
-          {settings && !settings.dashboardAuthRequired && getStoredAdminKey() === "" && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="h-4 w-4 shrink-0 text-amber-400" />
-                <span>
-                  Dashboard auth key is not set yet. Protect your public URL by setting an admin
-                  key in <strong>Meta Setup</strong> or via{" "}
-                  <code className="rounded bg-black/30 px-1 py-0.5">DASHBOARD_ADMIN_KEY</code>.
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTab("settings")}
-                className="font-semibold text-amber-300 underline"
-              >
-                Configure
-              </button>
-            </div>
+          {/* QUICK SETUP WIZARD TAB */}
+          {tab === "setup" && settings && (
+            <QuickSetupWizard
+              settings={settings}
+              onUpdated={() => loadAll(user)}
+              onFinishToOverview={() => setTab("overview")}
+            />
           )}
 
           {/* OVERVIEW TAB */}
           {tab === "overview" && (
             <div className="space-y-6">
+              {!settings?.igAccessTokenConfigured && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-fuchsia-500/30 bg-gradient-to-r from-fuchsia-950/40 to-slate-900 p-4">
+                  <div className="flex items-center gap-3">
+                    <Rocket className="h-5 w-5 text-fuchsia-400" />
+                    <div>
+                      <div className="text-sm font-semibold text-white">
+                        Ready to connect your Instagram?
+                      </div>
+                      <div className="text-xs text-slate-400">
+                        Use the 3-step Quick Setup wizard—it takes under 2 minutes.
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setTab("setup")}
+                    className="rounded-xl bg-fuchsia-600 px-4 py-2 text-xs font-semibold text-white hover:bg-fuchsia-500"
+                  >
+                    Open Quick Setup
+                  </button>
+                </div>
+              )}
+
               <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
                 <StatCard
                   label="Automated DMs Sent"
@@ -500,7 +526,7 @@ export default function App() {
                         No webhook events logged yet
                       </p>
                       <p className="mt-1 text-xs text-slate-500">
-                        Try the Webhook Simulator to generate your first live trace.
+                        Try the Simulator to test your starter rules right now.
                       </p>
                       <button
                         type="button"
@@ -572,7 +598,9 @@ export default function App() {
                             {log.status}
                           </span>
                         </div>
-                        <p className="mt-1 truncate text-slate-400">&ldquo;{log.incomingText}&rdquo;</p>
+                        <p className="mt-1 truncate text-slate-400">
+                          &ldquo;{log.incomingText}&rdquo;
+                        </p>
                         <div className="mt-1 text-[10px] text-slate-500">
                           {log.ruleName ?? "No rule matched"}
                         </div>
@@ -736,7 +764,9 @@ export default function App() {
           )}
 
           {/* SIMULATOR TAB */}
-          {tab === "simulator" && <SimulatorPanel onSimulated={() => void loadAll()} />}
+          {tab === "simulator" && (
+            <SimulatorPanel onSimulated={() => void loadAll(user)} />
+          )}
 
           {/* LOGS TAB */}
           {tab === "logs" && (
@@ -782,7 +812,7 @@ export default function App() {
                   type="button"
                   onClick={async () => {
                     await api.clearLogs();
-                    await loadAll();
+                    await loadAll(user);
                   }}
                   className="rounded-xl border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800 hover:text-rose-300"
                 >
@@ -945,20 +975,30 @@ export default function App() {
             </div>
           )}
 
-          {/* SETTINGS & META SETUP TAB */}
+          {/* SIMPLIFIED SETTINGS TAB */}
           {tab === "settings" && (
-            <div className="grid gap-6 lg:grid-cols-5">
+            <div className="space-y-6">
               <form
                 onSubmit={handleSaveSettings}
-                className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-6 lg:col-span-3"
+                className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-6"
               >
-                <h2 className="text-base font-semibold text-white">
-                  Instagram &amp; Security Configuration
-                </h2>
-                <p className="text-xs text-slate-400">
-                  Start in <strong>Dry Run</strong> while testing, then switch to{" "}
-                  <strong>Live</strong> once your Meta App &amp; Instagram Token are verified.
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-semibold text-white">
+                      Workspace &amp; Instagram Settings
+                    </h2>
+                    <p className="text-xs text-slate-400">
+                      Manage live/test mode or update your Instagram token anytime.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setTab("setup")}
+                    className="rounded-xl border border-fuchsia-500/40 bg-fuchsia-500/10 px-3 py-1.5 text-xs font-medium text-fuchsia-200 hover:bg-fuchsia-500/20"
+                  >
+                    Launch Easy Setup Wizard
+                  </button>
+                </div>
 
                 {settingsNotice && (
                   <div className="rounded-xl border border-fuchsia-500/40 bg-fuchsia-500/10 px-4 py-2.5 text-xs text-fuchsia-200">
@@ -981,96 +1021,120 @@ export default function App() {
                       }
                       className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                     >
-                      <option value="dry_run">Dry Run (Simulate &amp; Log only)</option>
-                      <option value="live">Live (Send real Meta API replies)</option>
+                      <option value="dry_run">Safe Test Mode (Dry Run)</option>
+                      <option value="live">Live (Reply to real followers)</option>
                     </select>
                   </div>
 
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-300">
-                      Instagram Account ID
-                    </label>
-                    <input
-                      value={settingsForm.igAccountId}
-                      onChange={(e) =>
-                        setSettingsForm((p) => ({ ...p, igAccountId: e.target.value }))
-                      }
-                      placeholder="17841400..."
-                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-300">
-                      Meta Webhook Verify Token{" "}
+                      Instagram Access Token{" "}
                       <span className="text-slate-500">
-                        ({settings?.metaVerifyTokenPreview})
-                      </span>
-                    </label>
-                    <input
-                      value={settingsForm.metaVerifyToken}
-                      onChange={(e) =>
-                        setSettingsForm((p) => ({ ...p, metaVerifyToken: e.target.value }))
-                      }
-                      placeholder="Leave blank to keep existing"
-                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-300">
-                      Meta App Secret{" "}
-                      <span className="text-slate-500">
-                        ({settings?.metaAppSecretConfigured ? "Configured" : "Not set"})
+                        ({settings?.igAccessTokenConfigured ? "Connected" : "Not set"})
                       </span>
                     </label>
                     <input
                       type="password"
-                      value={settingsForm.metaAppSecret}
+                      value={settingsForm.igAccessToken}
                       onChange={(e) =>
-                        setSettingsForm((p) => ({ ...p, metaAppSecret: e.target.value }))
+                        setSettingsForm((p) => ({ ...p, igAccessToken: e.target.value }))
                       }
-                      placeholder="For X-Hub-Signature-256"
+                      placeholder="Paste new token to update"
                       className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                     />
                   </div>
                 </div>
 
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-300">
-                    Instagram Graph API Access Token{" "}
-                    <span className="text-slate-500">
-                      ({settings?.igAccessTokenConfigured ? "Configured" : "Not set"})
-                    </span>
-                  </label>
-                  <input
-                    type="password"
-                    value={settingsForm.igAccessToken}
-                    onChange={(e) =>
-                      setSettingsForm((p) => ({ ...p, igAccessToken: e.target.value }))
-                    }
-                    placeholder="EAAG... (or set IG_ACCESS_TOKEN via wrangler secret put)"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                  />
-                </div>
+                <div className="border-t border-slate-800 pt-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvancedSettings((v) => !v)}
+                    className="flex items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-white"
+                  >
+                    {showAdvancedSettings ? (
+                      <ChevronUp className="h-4 w-4" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4" />
+                    )}
+                    Advanced / Custom Meta Developer Webhook Settings
+                  </button>
 
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-300">
-                    Dashboard Admin Access Key{" "}
-                    <span className="text-slate-500">
-                      ({settings?.dashboardAuthRequired ? "Enabled" : "Open"})
-                    </span>
-                  </label>
-                  <input
-                    type="password"
-                    value={settingsForm.dashboardAdminKey}
-                    onChange={(e) =>
-                      setSettingsForm((p) => ({ ...p, dashboardAdminKey: e.target.value }))
-                    }
-                    placeholder="Set a password to lock this dashboard"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                  />
+                  {showAdvancedSettings && (
+                    <div className="mt-4 space-y-4 rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+                      <div>
+                        <div className="mb-1 text-xs font-medium text-slate-300">
+                          Your Private Customer Webhook URL
+                        </div>
+                        <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 font-mono text-xs text-fuchsia-300">
+                          <span className="truncate">{customerWebhookUrl}</span>
+                          <button
+                            type="button"
+                            onClick={copyWebhookUrl}
+                            className="inline-flex shrink-0 items-center gap-1 text-slate-400 hover:text-white"
+                          >
+                            {copiedWebhook ? (
+                              <Check className="h-3.5 w-3.5 text-emerald-400" />
+                            ) : (
+                              <Copy className="h-3.5 w-3.5" />
+                            )}
+                            {copiedWebhook ? "Copied" : "Copy"}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid gap-4 sm:grid-cols-3">
+                        <div>
+                          <label className="mb-1 block text-xs font-medium text-slate-300">
+                            IG Account ID
+                          </label>
+                          <input
+                            value={settingsForm.igAccountId}
+                            onChange={(e) =>
+                              setSettingsForm((p) => ({
+                                ...p,
+                                igAccountId: e.target.value,
+                              }))
+                            }
+                            placeholder="Auto-detected"
+                            className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-xs font-medium text-slate-300">
+                            Verify Token ({settings?.metaVerifyTokenPreview})
+                          </label>
+                          <input
+                            value={settingsForm.metaVerifyToken}
+                            onChange={(e) =>
+                              setSettingsForm((p) => ({
+                                ...p,
+                                metaVerifyToken: e.target.value,
+                              }))
+                            }
+                            placeholder="Keep existing"
+                            className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-xs font-medium text-slate-300">
+                            Meta App Secret
+                          </label>
+                          <input
+                            type="password"
+                            value={settingsForm.metaAppSecret}
+                            onChange={(e) =>
+                              setSettingsForm((p) => ({
+                                ...p,
+                                metaAppSecret: e.target.value,
+                              }))
+                            }
+                            placeholder="Optional override"
+                            className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 pt-2">
@@ -1079,7 +1143,7 @@ export default function App() {
                     disabled={savingSettings}
                     className="rounded-xl bg-gradient-to-r from-fuchsia-600 to-violet-600 px-4 py-2 text-sm font-semibold text-white transition hover:brightness-110 disabled:opacity-60"
                   >
-                    {savingSettings ? "Saving..." : "Save Configuration"}
+                    {savingSettings ? "Saving..." : "Save Settings"}
                   </button>
                   <button
                     type="button"
@@ -1091,42 +1155,82 @@ export default function App() {
                   </button>
                 </div>
               </form>
+            </div>
+          )}
 
-              <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-6 lg:col-span-2">
-                <h3 className="text-base font-semibold text-white">
-                  Meta Developer Setup Guide
-                </h3>
-                <ol className="list-decimal space-y-3 pl-4 text-xs leading-relaxed text-slate-300">
-                  <li>
-                    Switch your Instagram account to <strong>Business</strong> or{" "}
-                    <strong>Creator</strong> and link it to a Facebook Page (or use Instagram API
-                    with Instagram Login).
-                  </li>
-                  <li>
-                    In <strong>Meta for Developers → App → Webhooks</strong>, select{" "}
-                    <strong>Instagram</strong> and paste your Callback URL:
-                    <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 font-mono text-[11px] text-fuchsia-300">
-                      <span className="truncate">{webhookUrl}</span>
-                      <button
-                        type="button"
-                        onClick={copyWebhookUrl}
-                        className="shrink-0 text-slate-400 hover:text-white"
-                      >
-                        Copy
-                      </button>
-                    </div>
-                  </li>
-                  <li>
-                    Enter your matching <strong>Verify Token</strong> and subscribe to the{" "}
-                    <code className="text-amber-300">comments</code> and{" "}
-                    <code className="text-amber-300">messages</code> webhook fields.
-                  </li>
-                  <li>
-                    Ensure your token includes{" "}
-                    <code className="text-slate-200">instagram_manage_comments</code> and{" "}
-                    <code className="text-slate-200">instagram_manage_messages</code> permissions.
-                  </li>
-                </ol>
+          {/* SAAS OWNER ADMIN TAB */}
+          {tab === "admin" && user.role === "admin" && (
+            <div className="space-y-4">
+              <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
+                <h2 className="text-base font-semibold text-white">
+                  Customer Accounts ({customers.length})
+                </h2>
+                <p className="mt-1 text-xs text-slate-400">
+                  Manage every customer signed up on your InstaFlow SaaS platform.
+                </p>
+
+                <div className="mt-4 overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-800 text-slate-400">
+                      <tr>
+                        <th className="py-2.5 pr-4 font-medium">Customer</th>
+                        <th className="py-2.5 pr-4 font-medium">Instagram</th>
+                        <th className="py-2.5 pr-4 font-medium">Rules / Events</th>
+                        <th className="py-2.5 pr-4 font-medium">Plan</th>
+                        <th className="py-2.5 font-medium">Joined</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {customers.map((c) => (
+                        <tr key={c.id}>
+                          <td className="py-3 pr-4">
+                            <div className="font-semibold text-white">
+                              {c.name}{" "}
+                              {c.role === "admin" && (
+                                <span className="ml-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                  Owner
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-400">{c.email}</div>
+                          </td>
+                          <td className="py-3 pr-4">
+                            {c.igConnected ? (
+                              <span className="text-emerald-300">
+                                {c.igUsername ? `@${c.igUsername}` : "Connected"} (
+                                {c.automationMode})
+                              </span>
+                            ) : (
+                              <span className="text-slate-500">Not connected</span>
+                            )}
+                          </td>
+                          <td className="py-3 pr-4 text-slate-300">
+                            {c.ruleCount} rules · {c.eventCount} events
+                          </td>
+                          <td className="py-3 pr-4">
+                            <select
+                              value={c.plan}
+                              onChange={async (e) => {
+                                await api.updateCustomer(c.id, {
+                                  plan: e.target.value as UserPlan,
+                                });
+                                await loadAll(user);
+                              }}
+                              className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white"
+                            >
+                              <option value="starter">Starter</option>
+                              <option value="pro">Pro</option>
+                              <option value="agency">Agency</option>
+                            </select>
+                          </td>
+                          <td className="py-3 font-mono text-[11px] text-slate-400">
+                            {new Date(c.createdAt).toLocaleDateString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
           )}

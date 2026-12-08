@@ -2,10 +2,17 @@ import { describe, expect, it } from "vitest";
 import type { AutomationRule } from "../../shared/types";
 import { findMatchingRule, renderTemplate } from "../lib/matcher";
 import { parseMetaWebhookEvents } from "../lib/processor";
-import { timingSafeEqualStrings, verifyMetaSignature } from "../lib/security";
+import {
+  hashPassword,
+  sha256Hex,
+  timingSafeEqualStrings,
+  verifyMetaSignature,
+  verifyPassword,
+} from "../lib/security";
 
 const baseRule: AutomationRule = {
   id: "rule-1",
+  userId: "usr_demo",
   name: "Guide DM",
   description: "",
   triggerType: "comment",
@@ -83,12 +90,13 @@ describe("automation matcher", () => {
 });
 
 describe("meta webhook parser & security", () => {
-  it("extracts comments and DMs while ignoring own echoes", () => {
+  it("extracts entryId, comments, and DMs while ignoring own echoes", () => {
     const events = parseMetaWebhookEvents(
       {
         object: "instagram",
         entry: [
           {
+            id: "ig_biz_account_123",
             changes: [
               {
                 field: "comments",
@@ -112,6 +120,7 @@ describe("meta webhook parser & security", () => {
             messaging: [
               {
                 sender: { id: "user_10" },
+                recipient: { id: "ig_biz_account_123" },
                 message: { text: "What is the pricing?", is_echo: false },
               },
               {
@@ -126,13 +135,15 @@ describe("meta webhook parser & security", () => {
     );
 
     expect(events).toHaveLength(2);
+    expect(events[0].entryId).toBe("ig_biz_account_123");
     expect(events[0].eventType).toBe("comment");
     expect(events[0].username).toBe("maya");
+    expect(events[1].entryId).toBe("ig_biz_account_123");
     expect(events[1].eventType).toBe("dm");
     expect(events[1].text).toBe("What is the pricing?");
   });
 
-  it("verifies HMAC-SHA256 Meta signatures in constant time", async () => {
+  it("verifies HMAC-SHA256 Meta signatures and PBKDF2 passwords", async () => {
     const body = '{"object":"instagram"}';
     const secret = "test_app_secret";
     const key = await crypto.subtle.importKey(
@@ -151,5 +162,12 @@ describe("meta webhook parser & security", () => {
     expect(await verifyMetaSignature(body, "sha256=deadbeef", secret)).toBe(false);
     expect(timingSafeEqualStrings("abc", "abc")).toBe(true);
     expect(timingSafeEqualStrings("abc", "abd")).toBe(false);
+
+    const hash = await hashPassword("supersecret123");
+    expect(await verifyPassword("supersecret123", hash)).toBe(true);
+    expect(await verifyPassword("wrongpassword", hash)).toBe(false);
+
+    const tokenDigest = await sha256Hex("session_abc");
+    expect(tokenDigest).toHaveLength(64);
   });
 });

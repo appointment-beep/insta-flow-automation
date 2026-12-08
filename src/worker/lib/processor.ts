@@ -9,7 +9,16 @@ import {
   type RuntimeConfig,
 } from "./db";
 import { sendInstagramDm, sendPublicCommentReply } from "./instagram";
-import { findMatchingRule, pickPublicReply, renderTemplate, type IncomingEvent } from "./matcher";
+import {
+  findMatchingRule,
+  pickPublicReply,
+  renderTemplate,
+  type IncomingEvent,
+} from "./matcher";
+
+export interface WebhookEventWithEntry extends IncomingEvent {
+  entryId: string | null;
+}
 
 interface MetaWebhookBody {
   object?: string;
@@ -44,23 +53,24 @@ interface MetaWebhookBody {
 export function parseMetaWebhookEvents(
   body: MetaWebhookBody,
   ownAccountId: string
-): IncomingEvent[] {
-  const events: IncomingEvent[] = [];
+): WebhookEventWithEntry[] {
+  const events: WebhookEventWithEntry[] = [];
   if (!body || body.object !== "instagram" || !Array.isArray(body.entry)) {
     return events;
   }
 
   for (const entry of body.entry) {
-    // 1. Comment events (entry.changes with field === 'comments')
+    const entryId = entry.id ?? null;
+
     if (Array.isArray(entry.changes)) {
       for (const change of entry.changes) {
         if (change.field === "comments" && change.value?.text) {
           const fromId = change.value.from?.id ?? "";
           if (ownAccountId && fromId === ownAccountId) {
-            // Skip comments authored by our own account to avoid reply loops
             continue;
           }
           events.push({
+            entryId,
             eventType: "comment",
             igUserId: fromId || "unknown_user",
             username: change.value.from?.username ?? "instagram_user",
@@ -73,7 +83,6 @@ export function parseMetaWebhookEvents(
       }
     }
 
-    // 2. DM & Story Reply events (entry.messaging)
     if (Array.isArray(entry.messaging)) {
       for (const msg of entry.messaging) {
         if (msg.message?.is_echo) continue;
@@ -84,6 +93,7 @@ export function parseMetaWebhookEvents(
 
         const isStoryReply = Boolean(msg.message?.reply_to?.story);
         events.push({
+          entryId: msg.recipient?.id ?? entryId,
           eventType: isStoryReply ? "story_reply" : "dm",
           igUserId: senderId,
           username: `user_${senderId.slice(-5)}`,
@@ -101,21 +111,22 @@ export function parseMetaWebhookEvents(
 
 /**
  * Executes rule matching, cooldown verification, Meta Graph API delivery (or dry-run simulation),
- * contact CRM upsert, and D1 audit logging for a single incoming event.
+ * contact CRM upsert, and D1 audit logging scoped strictly to a tenant userId.
  */
 export async function processIncomingEvent(params: {
   db: D1Database;
+  userId: string;
   config: RuntimeConfig;
   event: IncomingEvent;
   forceSimulate?: boolean;
 }): Promise<AutomationLog> {
-  const { db, config, event } = params;
+  const { db, userId, config, event } = params;
   const isSimulated = Boolean(params.forceSimulate) || config.automationMode === "dry_run";
 
-  const rules = await listRules(db);
+  const rules = await listRules(db, userId);
   const match = findMatchingRule(rules, event);
 
-  await upsertContact(db, {
+  await upsertContact(db, userId, {
     igUserId: event.igUserId,
     username: event.username,
     interactionType: event.eventType,
@@ -124,7 +135,7 @@ export async function processIncomingEvent(params: {
   });
 
   if (!match) {
-    return insertLog(db, {
+    return insertLog(db, userId, {
       ruleId: null,
       ruleName: null,
       eventType: event.eventType,
@@ -144,9 +155,15 @@ export async function processIncomingEvent(params: {
   }
 
   const { rule, matchedKeyword } = match;
-  const inCooldown = await isWithinCooldown(db, rule.id, event.igUserId, rule.cooldownMinutes);
+  const inCooldown = await isWithinCooldown(
+    db,
+    userId,
+    rule.id,
+    event.igUserId,
+    rule.cooldownMinutes
+  );
   if (inCooldown) {
-    return insertLog(db, {
+    return insertLog(db, userId, {
       ruleId: rule.id,
       ruleName: rule.name,
       eventType: event.eventType,
@@ -180,10 +197,10 @@ export async function processIncomingEvent(params: {
 
   if (isSimulated) {
     await Promise.all([
-      recordRuleTriggered(db, rule.id),
-      touchCooldown(db, rule.id, event.igUserId),
+      recordRuleTriggered(db, userId, rule.id),
+      touchCooldown(db, userId, rule.id, event.igUserId),
     ]);
-    return insertLog(db, {
+    return insertLog(db, userId, {
       ruleId: rule.id,
       ruleName: rule.name,
       eventType: event.eventType,
@@ -203,7 +220,7 @@ export async function processIncomingEvent(params: {
   }
 
   if (!config.igAccessToken) {
-    return insertLog(db, {
+    return insertLog(db, userId, {
       ruleId: rule.id,
       ruleName: rule.name,
       eventType: event.eventType,
@@ -217,7 +234,7 @@ export async function processIncomingEvent(params: {
       publicReplyText,
       dmSentText: dmText,
       status: "failed",
-      errorMessage: "Live mode requires IG_ACCESS_TOKEN configured in Settings or Worker secrets.",
+      errorMessage: "Live mode requires an Instagram Access Token connected in Quick Setup.",
       rawPayload: event.rawPayload,
     });
   }
@@ -251,11 +268,11 @@ export async function processIncomingEvent(params: {
     });
 
     await Promise.all([
-      recordRuleTriggered(db, rule.id),
-      touchCooldown(db, rule.id, event.igUserId),
+      recordRuleTriggered(db, userId, rule.id),
+      touchCooldown(db, userId, rule.id, event.igUserId),
     ]);
 
-    return insertLog(db, {
+    return insertLog(db, userId, {
       ruleId: rule.id,
       ruleName: rule.name,
       eventType: event.eventType,
@@ -277,12 +294,13 @@ export async function processIncomingEvent(params: {
     console.error(
       JSON.stringify({
         message: "instagram automation delivery failed",
+        userId,
         ruleId: rule.id,
         eventType: event.eventType,
         error: message,
       })
     );
-    return insertLog(db, {
+    return insertLog(db, userId, {
       ruleId: rule.id,
       ruleName: rule.name,
       eventType: event.eventType,

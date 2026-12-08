@@ -1,6 +1,23 @@
+const PBKDF2_ITERATIONS = 100_000;
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function fromHex(hex: string): Uint8Array {
+  const clean = hex.trim();
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
 /**
  * Constant-time comparison for two UTF-8 strings to prevent timing side-channels
- * on webhook verify tokens, HMAC signatures, and admin keys.
+ * on webhook verify tokens, HMAC signatures, and session hashes.
  */
 export function timingSafeEqualStrings(a: string, b: string): boolean {
   const encoder = new TextEncoder();
@@ -17,6 +34,93 @@ export function timingSafeEqualStrings(a: string, b: string): boolean {
   }
 
   return diff === 0;
+}
+
+/**
+ * Generates a cryptographically secure random hex token.
+ */
+export function generateRandomToken(byteLength = 24): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return toHex(bytes);
+}
+
+/**
+ * Computes SHA-256 hex digest (used for storing session token hashes safely in D1).
+ */
+export async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(value)
+  );
+  return toHex(new Uint8Array(digest));
+}
+
+/**
+ * Hashes a user password with PBKDF2-SHA256 and a random 16-byte salt.
+ */
+export async function hashPassword(password: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      salt,
+      iterations: PBKDF2_ITERATIONS,
+      hash: "SHA-256",
+    },
+    key,
+    256
+  );
+
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${toHex(salt)}$${toHex(new Uint8Array(bits))}`;
+}
+
+/**
+ * Verifies a plaintext password against a stored PBKDF2-SHA256 hash.
+ */
+export async function verifyPassword(
+  password: string,
+  storedHash: string
+): Promise<boolean> {
+  const parts = storedHash.split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
+
+  const iterations = Number(parts[1]);
+  if (!Number.isFinite(iterations) || iterations < 10_000) return false;
+
+  const salt = fromHex(parts[2]);
+  const expectedHex = parts[3];
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      salt: salt as BufferSource,
+      iterations,
+      hash: "SHA-256",
+    },
+    key,
+    256
+  );
+
+  return timingSafeEqualStrings(toHex(new Uint8Array(bits)), expectedHex);
 }
 
 /**
@@ -42,9 +146,7 @@ export async function verifyMetaSignature(
   );
 
   const sigBuffer = await crypto.subtle.sign("HMAC", key, encoder.encode(rawBody));
-  const computedHex = Array.from(new Uint8Array(sigBuffer))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+  const computedHex = toHex(new Uint8Array(sigBuffer));
 
   return timingSafeEqualStrings(computedHex, expectedHex);
 }
