@@ -131,6 +131,7 @@ export interface PublicSettings {
 export interface PlatformOAuthSettings {
   metaAppId: string;
   metaAppSecretConfigured: boolean;
+  metaLoginConfigId: string;
   metaVerifyToken: string;
   oauthRedirectUri: string;
   sharedWebhookUrl: string;

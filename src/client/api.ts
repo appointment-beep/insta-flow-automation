@@ -156,6 +156,7 @@ export const api = {
   updatePlatformOAuth: (payload: {
     metaAppId?: string;
     metaAppSecret?: string;
+    metaLoginConfigId?: string;
     metaVerifyToken?: string;
   }) =>
     apiFetch<PlatformOAuthSettings>("/api/admin/platform-oauth", {

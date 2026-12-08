@@ -37,6 +37,7 @@ import {
 } from "./lib/db";
 import {
   exchangeInstagramOAuthCode,
+  exchangeUnifiedOAuthCode,
   fetchInstagramMedia,
   subscribeInstagramWebhooks,
   verifyInstagramConnection,
@@ -375,6 +376,38 @@ app.get("/api/oauth/instagram/callback", async (c) => {
   try {
     const origin = new URL(c.req.url).origin;
     const redirectUri = `${origin}/api/oauth/instagram/callback`;
+    const apiVersion = c.env.META_GRAPH_API_VERSION || "v22.0";
+
+    if (platformOAuth.loginConfigId) {
+      const unified = await exchangeUnifiedOAuthCode({
+        clientId: platformOAuth.appId,
+        clientSecret: platformOAuth.appSecret,
+        redirectUri,
+        code,
+        apiVersion,
+      });
+
+      await setUserSettings(c.env.DB, user.id, {
+        ig_access_token: unified.accessToken,
+        ig_account_id: unified.igAccountId,
+        ...(unified.igUsername ? { ig_username: unified.igUsername } : {}),
+      });
+
+      if (unified.pageId) {
+        await fetch(
+          `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(
+            unified.pageId
+          )}/subscribed_apps?subscribed_fields=feed,messages`,
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${unified.accessToken}` },
+          }
+        ).catch(() => null);
+      }
+
+      return c.redirect("/?connected=1");
+    }
+
     const exchanged = await exchangeInstagramOAuthCode({
       clientId: platformOAuth.appId,
       clientSecret: platformOAuth.appSecret,
@@ -382,7 +415,6 @@ app.get("/api/oauth/instagram/callback", async (c) => {
       code,
     });
 
-    const apiVersion = c.env.META_GRAPH_API_VERSION || "v22.0";
     const profile = await verifyInstagramConnection({
       accessToken: exchanged.accessToken,
       apiVersion,
@@ -397,7 +429,6 @@ app.get("/api/oauth/instagram/callback", async (c) => {
       ...(profile.username ? { ig_username: profile.username } : {}),
     });
 
-    // Subscribe customer IG account to comments & messages webhooks automatically
     await subscribeInstagramWebhooks({
       accessToken: exchanged.accessToken,
       apiVersion,
@@ -453,6 +484,19 @@ app.get("/api/oauth/instagram/start", async (c) => {
 
   const origin = new URL(c.req.url).origin;
   const redirectUri = `${origin}/api/oauth/instagram/callback`;
+  const apiVersion = c.env.META_GRAPH_API_VERSION || "v22.0";
+
+  if (platformOAuth.loginConfigId) {
+    const authUrl = new URL(`https://www.facebook.com/${apiVersion}/dialog/oauth`);
+    authUrl.searchParams.set("client_id", platformOAuth.appId);
+    authUrl.searchParams.set("redirect_uri", redirectUri);
+    authUrl.searchParams.set("state", user.id);
+    authUrl.searchParams.set("config_id", platformOAuth.loginConfigId);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("override_default_response_type", "true");
+    return c.json({ url: authUrl.toString() });
+  }
+
   const authUrl = new URL("https://www.instagram.com/oauth/authorize");
   authUrl.searchParams.set("enable_fb_login", "0");
   authUrl.searchParams.set("force_authentication", "1");
@@ -880,6 +924,7 @@ app.get("/api/admin/platform-oauth", async (c) => {
   return c.json({
     metaAppId: cfg.appId,
     metaAppSecretConfigured: Boolean(cfg.appSecret),
+    metaLoginConfigId: cfg.loginConfigId,
     metaVerifyToken: cfg.verifyToken,
     oauthRedirectUri: `${origin}/api/oauth/instagram/callback`,
     sharedWebhookUrl: `${origin}/api/webhooks/instagram`,
@@ -894,6 +939,7 @@ app.put("/api/admin/platform-oauth", async (c) => {
   const body = (await c.req.json().catch(() => null)) as {
     metaAppId?: string;
     metaAppSecret?: string;
+    metaLoginConfigId?: string;
     metaVerifyToken?: string;
   } | null;
   if (!body) {
@@ -917,6 +963,7 @@ app.put("/api/admin/platform-oauth", async (c) => {
   return c.json({
     metaAppId: cfg.appId,
     metaAppSecretConfigured: Boolean(cfg.appSecret),
+    metaLoginConfigId: cfg.loginConfigId,
     metaVerifyToken: cfg.verifyToken,
     oauthRedirectUri: `${origin}/api/oauth/instagram/callback`,
     sharedWebhookUrl: `${origin}/api/webhooks/instagram`,

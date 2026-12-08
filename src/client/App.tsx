@@ -84,6 +84,7 @@ export default function App() {
   const [platformForm, setPlatformForm] = useState({
     metaAppId: "",
     metaAppSecret: "",
+    metaLoginConfigId: "",
     metaVerifyToken: "",
   });
   const [platformNotice, setPlatformNotice] = useState<string | null>(null);
@@ -154,6 +155,7 @@ export default function App() {
           setPlatformForm((prev) => ({
             ...prev,
             metaAppId: platformRes.metaAppId,
+            metaLoginConfigId: platformRes.metaLoginConfigId,
             metaVerifyToken: platformRes.metaVerifyToken,
           }));
         }
@@ -169,6 +171,17 @@ export default function App() {
   );
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const oauthErr = params.get("oauth_error");
+    const connected = params.get("connected");
+    if (oauthErr) {
+      setBannerError(`Instagram Login error: ${oauthErr}`);
+      window.history.replaceState({}, "", "/");
+    } else if (connected === "1") {
+      setTab("setup");
+      window.history.replaceState({}, "", "/");
+    }
+
     api
       .me()
       .then((res) => {
@@ -1273,7 +1286,7 @@ export default function App() {
                   </div>
                 )}
 
-                <div className="mt-4 grid gap-3 sm:grid-cols-3">
+                <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-300">
                       Meta Developer App ID (numeric)
@@ -1301,6 +1314,22 @@ export default function App() {
                         setPlatformForm((p) => ({ ...p, metaAppSecret: e.target.value }))
                       }
                       placeholder="32-char secret from Meta Portal"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-300">
+                      Unified Login Config ID
+                    </label>
+                    <input
+                      value={platformForm.metaLoginConfigId}
+                      onChange={(e) =>
+                        setPlatformForm((p) => ({
+                          ...p,
+                          metaLoginConfigId: e.target.value,
+                        }))
+                      }
+                      placeholder="1911250390043038"
                       className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                     />
                   </div>

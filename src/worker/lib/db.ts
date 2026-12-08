@@ -1065,6 +1065,7 @@ export function toPublicSettings(
 export interface PlatformOAuthConfig {
   appId: string;
   appSecret: string;
+  loginConfigId: string;
   verifyToken: string;
 }
 
@@ -1083,6 +1084,7 @@ export async function getPlatformOAuthConfig(
   return {
     appId: env.META_APP_ID || map.platform_meta_app_id || "",
     appSecret: env.META_APP_SECRET || map.platform_meta_app_secret || "",
+    loginConfigId: map.platform_meta_login_config_id || "",
     verifyToken:
       env.META_VERIFY_TOKEN || map.platform_meta_verify_token || "instaflow_verify_token",
   };
@@ -1093,6 +1095,7 @@ export async function setPlatformOAuthConfig(
   entries: {
     metaAppId?: string;
     metaAppSecret?: string;
+    metaLoginConfigId?: string;
     metaVerifyToken?: string;
   }
 ): Promise<void> {
@@ -1103,6 +1106,9 @@ export async function setPlatformOAuthConfig(
   }
   if (entries.metaAppSecret?.trim()) {
     pairs.push(["platform_meta_app_secret", entries.metaAppSecret.trim()]);
+  }
+  if (entries.metaLoginConfigId !== undefined) {
+    pairs.push(["platform_meta_login_config_id", entries.metaLoginConfigId.trim()]);
   }
   if (entries.metaVerifyToken?.trim()) {
     pairs.push(["platform_meta_verify_token", entries.metaVerifyToken.trim()]);

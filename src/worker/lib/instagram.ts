@@ -217,6 +217,91 @@ export async function subscribeInstagramWebhooks(config: MetaApiConfig): Promise
 }
 
 /**
+ * Exchanges a Meta Unified Login (Facebook Login for Business) authorization code
+ * for a long-lived user access token and discovers the connected Instagram Business account.
+ */
+export async function exchangeUnifiedOAuthCode(params: {
+  clientId: string;
+  clientSecret: string;
+  redirectUri: string;
+  code: string;
+  apiVersion: string;
+}): Promise<{
+  accessToken: string;
+  igAccountId: string;
+  igUsername?: string;
+  pageId?: string;
+}> {
+  const tokenUrl = new URL(`https://graph.facebook.com/${params.apiVersion}/oauth/access_token`);
+  tokenUrl.searchParams.set("client_id", params.clientId);
+  tokenUrl.searchParams.set("redirect_uri", params.redirectUri);
+  tokenUrl.searchParams.set("client_secret", params.clientSecret);
+  tokenUrl.searchParams.set("code", params.code);
+
+  const shortRes = await fetch(tokenUrl.toString());
+  const shortData = await parseMetaResponse<{ access_token: string }>(shortRes);
+
+  // Exchange for 60-day long-lived user token
+  let userToken = shortData.access_token;
+  const longUrl = new URL(`https://graph.facebook.com/${params.apiVersion}/oauth/access_token`);
+  longUrl.searchParams.set("grant_type", "fb_exchange_token");
+  longUrl.searchParams.set("client_id", params.clientId);
+  longUrl.searchParams.set("client_secret", params.clientSecret);
+  longUrl.searchParams.set("fb_exchange_token", shortData.access_token);
+
+  const longRes = await fetch(longUrl.toString());
+  if (longRes.ok) {
+    const longData = (await longRes.json()) as { access_token?: string };
+    if (longData.access_token) {
+      userToken = longData.access_token;
+    }
+  }
+
+  // Discover linked Facebook Page + Instagram Business Account
+  const accountsUrl = `https://graph.facebook.com/${params.apiVersion}/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name}&limit=20`;
+  const accountsRes = await fetch(accountsUrl, {
+    headers: { Authorization: `Bearer ${userToken}` },
+  });
+
+  if (accountsRes.ok) {
+    const accountsData = (await accountsRes.json()) as {
+      data?: Array<{
+        id: string;
+        name?: string;
+        access_token?: string;
+        instagram_business_account?: {
+          id: string;
+          username?: string;
+          name?: string;
+        };
+      }>;
+    };
+
+    const withIg = accountsData.data?.find((p) => Boolean(p.instagram_business_account?.id));
+    if (withIg?.instagram_business_account) {
+      return {
+        accessToken: withIg.access_token || userToken,
+        igAccountId: withIg.instagram_business_account.id,
+        igUsername: withIg.instagram_business_account.username,
+        pageId: withIg.id,
+      };
+    }
+  }
+
+  // Fallback: query /me directly in case token is scoped directly to Instagram node
+  const meRes = await fetch(
+    `https://graph.facebook.com/${params.apiVersion}/me?fields=id,name`,
+    { headers: { Authorization: `Bearer ${userToken}` } }
+  );
+  const meData = await parseMetaResponse<{ id: string; name?: string }>(meRes);
+  return {
+    accessToken: userToken,
+    igAccountId: meData.id,
+    igUsername: meData.name,
+  };
+}
+
+/**
  * Exchanges an Instagram OAuth authorization code for a short-lived and 60-day long-lived token.
  */
 export async function exchangeInstagramOAuthCode(params: {
