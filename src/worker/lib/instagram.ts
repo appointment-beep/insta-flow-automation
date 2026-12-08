@@ -80,6 +80,25 @@ export async function sendInstagramDm(
   )}/messages`;
 
   const hasCta = Boolean(opts.ctaTitle?.trim() && opts.ctaUrl?.trim());
+  const textWithLink = hasCta ? `${opts.text}\n\n${opts.ctaUrl!.trim()}` : opts.text;
+
+  // Comment private replies (recipient.comment_id) only get 1 attempt and Meta frequently
+  // rejects button templates on cold/non-follower comments, burning the slot. Send plain text+URL.
+  if (opts.recipient.comment_id) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${opts.config.accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        recipient: opts.recipient,
+        message: { text: textWithLink },
+      }),
+    });
+    return parseMetaResponse<{ message_id?: string; recipient_id?: string }>(res);
+  }
+
   const messagePayload = hasCta
     ? {
         attachment: {
@@ -110,6 +129,22 @@ export async function sendInstagramDm(
       message: messagePayload,
     }),
   });
+
+  if (!res.ok && hasCta) {
+    // Fallback to plain text + URL if template fails on recipient
+    const fallbackRes = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${opts.config.accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        recipient: opts.recipient,
+        message: { text: textWithLink },
+      }),
+    });
+    return parseMetaResponse<{ message_id?: string; recipient_id?: string }>(fallbackRes);
+  }
 
   return parseMetaResponse<{ message_id?: string; recipient_id?: string }>(res);
 }
