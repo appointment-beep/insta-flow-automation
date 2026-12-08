@@ -127,3 +127,22 @@ export interface PublicSettings {
   webhookPath: string;
   sharedWebhookPath: string;
 }
+
+export interface PlatformOAuthSettings {
+  metaAppId: string;
+  metaAppSecretConfigured: boolean;
+  metaVerifyToken: string;
+  oauthRedirectUri: string;
+  sharedWebhookUrl: string;
+}
+
+export interface InstagramMediaItem {
+  id: string;
+  caption?: string;
+  media_type?: string;
+  media_product_type?: string;
+  thumbnail_url?: string;
+  media_url?: string;
+  permalink?: string;
+  timestamp?: string;
+}

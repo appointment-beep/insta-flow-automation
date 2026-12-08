@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowRight,
   CheckCircle2,
@@ -6,18 +6,22 @@ import {
   Link2,
   Play,
   Rocket,
+  Shield,
   Sparkles,
 } from "lucide-react";
-import type { PublicSettings } from "../../shared/types";
+import type { AuthUser, PublicSettings } from "../../shared/types";
 import { api } from "../api";
+import { MediaPicker } from "./MediaPicker";
 
 interface QuickSetupWizardProps {
+  user: AuthUser;
   settings: PublicSettings;
   onUpdated: () => Promise<void>;
   onFinishToOverview: () => void;
 }
 
 export function QuickSetupWizard({
+  user,
   settings,
   onUpdated,
   onFinishToOverview,
@@ -25,53 +29,89 @@ export function QuickSetupWizard({
   const [step, setStep] = useState<1 | 2 | 3>(
     settings.igAccessTokenConfigured ? 2 : 1
   );
-  const [tokenInput, setTokenInput] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [ctaUrl, setCtaUrl] = useState("https://example.com/guide");
+  const [targetMediaId, setTargetMediaId] = useState("*");
+  const [targetMediaLabel, setTargetMediaLabel] = useState("Any Post / Reel");
   const [simResult, setSimResult] = useState<string | null>(null);
   const [simRunning, setSimRunning] = useState(false);
   const [finishing, setFinishing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  async function handleOAuthClick() {
-    setError(null);
-    try {
-      const { url } = await api.startInstagramOAuth();
-      window.location.href = url;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not start OAuth");
-    }
-  }
+  // One-time Owner OAuth activation state (only visible to platform admin if not yet configured)
+  const [showAdminSetup, setShowAdminSetup] = useState(false);
+  const [metaAppId, setMetaAppId] = useState("");
+  const [metaAppSecret, setMetaAppSecret] = useState("");
+  const [oauthRedirectUri, setOauthRedirectUri] = useState("");
+  const [savingAdminOAuth, setSavingAdminOAuth] = useState(false);
 
-  async function handleQuickConnect() {
+  useEffect(() => {
+    if (user.role === "admin" && !settings.oauthAvailable) {
+      api
+        .getPlatformOAuth()
+        .then((res) => {
+          setMetaAppId(res.metaAppId);
+          setOauthRedirectUri(res.oauthRedirectUri);
+        })
+        .catch(() => undefined);
+    }
+  }, [user.role, settings.oauthAvailable]);
+
+  async function handleLoginWithInstagram() {
     setError(null);
     setNotice(null);
     setConnecting(true);
     try {
-      const res = await api.quickConnectInstagram({ accessToken: tokenInput });
-      setNotice(
-        `Connected @${res.account.username || res.account.name || res.account.id}!`
-      );
-      setTokenInput("");
-      await onUpdated();
-      setStep(2);
+      const { url } = await api.startInstagramOAuth();
+      window.location.href = url;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not verify token");
-    } finally {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Could not start Login with Instagram."
+      );
+      if (user.role === "admin") {
+        setShowAdminSetup(true);
+      }
       setConnecting(false);
     }
   }
 
-  async function handleSaveLinkAndContinue() {
+  async function handleSaveAdminOAuth() {
+    setSavingAdminOAuth(true);
+    setError(null);
+    try {
+      await api.updatePlatformOAuth({
+        metaAppId,
+        metaAppSecret,
+      });
+      setNotice(
+        "Login with Instagram is now active for you and all your customers! Click 'Login with Instagram' above."
+      );
+      setShowAdminSetup(false);
+      await onUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save Meta App details");
+    } finally {
+      setSavingAdminOAuth(false);
+    }
+  }
+
+  async function handleSaveTargetAndContinue() {
     setError(null);
     setFinishing(true);
     try {
-      await api.completeOnboarding({ goLive: false, ctaUrl });
+      await api.completeOnboarding({
+        goLive: false,
+        ctaUrl,
+        targetMediaId,
+        targetMediaLabel,
+      });
       await onUpdated();
       setStep(3);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save your link");
+      setError(err instanceof Error ? err.message : "Could not save your setup");
     } finally {
       setFinishing(false);
     }
@@ -85,6 +125,7 @@ export function QuickSetupWizard({
         eventType: "comment",
         username: "new_follower",
         text: "Please send me the guide!",
+        mediaId: targetMediaId && targetMediaId !== "*" ? targetMediaId : undefined,
         bypassCooldown: true,
       });
       setSimResult(
@@ -102,7 +143,12 @@ export function QuickSetupWizard({
     setFinishing(true);
     setError(null);
     try {
-      await api.completeOnboarding({ goLive, ctaUrl });
+      await api.completeOnboarding({
+        goLive,
+        ctaUrl,
+        targetMediaId,
+        targetMediaLabel,
+      });
       await onUpdated();
       onFinishToOverview();
     } catch (err) {
@@ -114,11 +160,11 @@ export function QuickSetupWizard({
 
   return (
     <div className="space-y-6">
-      {/* Progress Steps Header */}
+      {/* 3-Step Progress Header */}
       <div className="grid gap-3 sm:grid-cols-3">
         {[
-          { num: 1, title: "1. Connect Instagram", sub: "1-click or paste token" },
-          { num: 2, title: "2. Set Your Link", sub: "What DM sends automatically" },
+          { num: 1, title: "1. Login with Instagram", sub: "1-click account connect" },
+          { num: 2, title: "2. Choose Reel/Post & Link", sub: "All posts or a specific Reel" },
           { num: 3, title: "3. Test & Go Live", sub: "Try it before turning on" },
         ].map((item) => {
           const active = step === item.num;
@@ -167,116 +213,148 @@ export function QuickSetupWizard({
         </div>
       )}
 
-      {/* STEP 1 */}
+      {/* STEP 1: Direct Login with Instagram */}
       {step === 1 && (
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h2 className="text-lg font-bold text-white">
-                Connect your Instagram Business or Creator account
-              </h2>
-              <p className="mt-1 text-xs text-slate-400">
-                No complicated IDs needed—we detect your @username and Account ID automatically.
-              </p>
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 sm:p-8">
+          <div className="mx-auto max-w-xl text-center">
+            <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-tr from-amber-500 via-fuchsia-500 to-violet-600 text-white shadow-xl shadow-fuchsia-950/50">
+              <Instagram className="h-7 w-7" />
             </div>
-            {settings.igAccessTokenConfigured && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                Connected {settings.igUsername ? `@${settings.igUsername}` : ""}
-              </span>
-            )}
-          </div>
 
-          <div className="mt-6 grid gap-6 lg:grid-cols-2">
-            {settings.oauthAvailable && (
-              <div className="flex flex-col justify-between rounded-2xl border border-fuchsia-500/30 bg-gradient-to-br from-fuchsia-950/30 to-slate-950 p-5">
-                <div>
-                  <div className="text-sm font-semibold text-white">
-                    Option A — 1-Click Instagram Login (Fastest)
-                  </div>
-                  <p className="mt-1.5 text-xs text-slate-400">
-                    Sign in with Instagram and grant message/comment permissions in one step.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleOAuthClick()}
-                  className="mt-5 inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-amber-500 via-fuchsia-600 to-violet-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg transition hover:brightness-110"
-                >
-                  <Instagram className="h-4 w-4" />
-                  Connect with Instagram
-                </button>
-              </div>
-            )}
+            <h2 className="text-xl font-bold text-white">
+              {settings.igAccessTokenConfigured
+                ? `Connected as @${settings.igUsername || "Instagram"}`
+                : "Connect your Instagram in one click"}
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-slate-400 sm:text-sm">
+              No tokens or developer setup needed. Just sign in with your Instagram
+              Business or Creator account and InstaFlow handles everything automatically.
+            </p>
 
-            <div
-              className={`rounded-2xl border border-slate-800 bg-slate-950/70 p-5 ${
-                settings.oauthAvailable ? "" : "lg:col-span-2"
-              }`}
-            >
-              <div className="text-sm font-semibold text-white">
-                {settings.oauthAvailable
-                  ? "Option B — Paste Access Token"
-                  : "Paste Your Instagram Access Token"}
-              </div>
-              <p className="mt-1 text-xs text-slate-400">
-                Paste a single token from your Meta App Dashboard and click Connect. We handle
-                everything else.
-              </p>
+            <div className="mt-6 flex flex-col items-center justify-center gap-3 sm:flex-row">
+              <button
+                type="button"
+                disabled={connecting}
+                onClick={() => void handleLoginWithInstagram()}
+                className="inline-flex w-full items-center justify-center gap-2.5 rounded-xl bg-gradient-to-r from-amber-500 via-fuchsia-600 to-violet-600 px-6 py-3 text-sm font-semibold text-white shadow-lg shadow-fuchsia-950/50 transition hover:brightness-110 disabled:opacity-60 sm:w-auto"
+              >
+                <Instagram className="h-4 w-4" />
+                {connecting
+                  ? "Opening Instagram..."
+                  : settings.igAccessTokenConfigured
+                  ? "Reconnect / Switch Instagram Account"
+                  : "Login with Instagram"}
+              </button>
 
-              <div className="mt-4 flex flex-col gap-3 sm:flex-row">
-                <input
-                  type="password"
-                  value={tokenInput}
-                  onChange={(e) => setTokenInput(e.target.value)}
-                  placeholder="Paste IGAA... or EAAG... token here"
-                  className="flex-1 rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2.5 text-sm text-white outline-none focus:border-fuchsia-500"
-                />
-                <button
-                  type="button"
-                  disabled={connecting || !tokenInput.trim()}
-                  onClick={() => void handleQuickConnect()}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-fuchsia-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-fuchsia-500 disabled:opacity-50"
-                >
-                  {connecting ? "Connecting..." : "Connect Account"}
-                </button>
-              </div>
-
-              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 pt-4 text-xs text-slate-400">
-                <span>Want to try the dashboard first before connecting Instagram?</span>
+              {settings.igAccessTokenConfigured ? (
                 <button
                   type="button"
                   onClick={() => setStep(2)}
-                  className="inline-flex items-center gap-1 font-semibold text-fuchsia-300 hover:underline"
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-5 py-3 text-sm font-semibold text-slate-950 transition hover:brightness-110 sm:w-auto"
                 >
-                  Skip &amp; test in Simulator <ArrowRight className="h-3.5 w-3.5" />
+                  Continue <ArrowRight className="h-4 w-4" />
                 </button>
-              </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setStep(2)}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-5 py-3 text-xs font-medium text-slate-300 transition hover:bg-slate-800 sm:w-auto"
+                >
+                  Try Demo Mode first <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
+
+            {user.role === "admin" && !settings.oauthAvailable && (
+              <div className="mt-6 rounded-2xl border border-amber-500/30 bg-amber-500/5 p-4 text-left">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
+                    <Shield className="h-4 w-4" />
+                    Platform Owner: Enable 1-Click Instagram Login (One-Time Setup)
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminSetup((v) => !v)}
+                    className="text-xs font-semibold text-amber-200 underline"
+                  >
+                    {showAdminSetup ? "Hide" : "Configure Now"}
+                  </button>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Only you (the SaaS owner) enter your Meta App ID &amp; Secret once here so
+                  all your customers can log in with 1 click.
+                </p>
+
+                {showAdminSetup && (
+                  <div className="mt-4 space-y-3 border-t border-amber-500/20 pt-3">
+                    {oauthRedirectUri && (
+                      <div className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-[11px] text-slate-300">
+                        Add this Redirect URI in Meta App → Instagram Login:{" "}
+                        <code className="block truncate pt-1 text-fuchsia-300">
+                          {oauthRedirectUri}
+                        </code>
+                      </div>
+                    )}
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <input
+                        value={metaAppId}
+                        onChange={(e) => setMetaAppId(e.target.value)}
+                        placeholder="Instagram App ID"
+                        className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                      />
+                      <input
+                        type="password"
+                        value={metaAppSecret}
+                        onChange={(e) => setMetaAppSecret(e.target.value)}
+                        placeholder="Instagram App Secret"
+                        className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={savingAdminOAuth || !metaAppId.trim() || !metaAppSecret.trim()}
+                      onClick={() => void handleSaveAdminOAuth()}
+                      className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:brightness-110 disabled:opacity-50"
+                    >
+                      {savingAdminOAuth ? "Saving..." : "Activate Login with Instagram"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
 
-      {/* STEP 2 */}
+      {/* STEP 2: Specific Reel / Post + Destination Link */}
       {step === 2 && (
         <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6">
           <div className="flex items-center gap-2 text-fuchsia-300">
             <Link2 className="h-4 w-4" />
             <span className="text-xs font-semibold uppercase tracking-wider">
-              Ready-Made Starter Flow
+              Choose Reel / Post &amp; Link
             </span>
           </div>
           <h2 className="mt-1 text-lg font-bold text-white">
-            Where should your automated DM send people?
+            Which Reel or Post should send your automated DM?
           </h2>
           <p className="mt-1 text-xs text-slate-400">
-            Whenever someone comments <code className="text-amber-300">guide</code>,{" "}
+            Run on every post or target one specific Reel/Post. When someone comments{" "}
+            <code className="text-amber-300">guide</code>,{" "}
             <code className="text-amber-300">link</code>, or{" "}
-            <code className="text-amber-300">send</code> on your Reel, InstaFlow replies to
-            their comment and DMs them this button link.
+            <code className="text-amber-300">send</code>, InstaFlow replies and DMs your link.
           </p>
 
-          <div className="mt-5 max-w-xl space-y-4">
+          <div className="mt-5 max-w-2xl space-y-4">
+            <MediaPicker
+              targetMediaId={targetMediaId}
+              targetMediaLabel={targetMediaLabel}
+              onChange={(id, label) => {
+                setTargetMediaId(id);
+                setTargetMediaLabel(label);
+              }}
+            />
+
             <div>
               <label className="mb-1.5 block text-xs font-medium text-slate-300">
                 Your Destination Link (Lead magnet, WhatsApp, Booking, or Store URL)
@@ -294,17 +372,17 @@ export function QuickSetupWizard({
               <button
                 type="button"
                 disabled={finishing}
-                onClick={() => void handleSaveLinkAndContinue()}
+                onClick={() => void handleSaveTargetAndContinue()}
                 className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-fuchsia-600 to-violet-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:brightness-110 disabled:opacity-60"
               >
-                Save Link &amp; Continue <ArrowRight className="h-4 w-4" />
+                Save &amp; Continue <ArrowRight className="h-4 w-4" />
               </button>
               <button
                 type="button"
                 onClick={() => setStep(3)}
                 className="rounded-xl border border-slate-700 px-4 py-2.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
               >
-                Keep default
+                Skip
               </button>
             </div>
           </div>
@@ -317,14 +395,16 @@ export function QuickSetupWizard({
           <div className="flex items-center gap-2 text-emerald-300">
             <Sparkles className="h-4 w-4" />
             <span className="text-xs font-semibold uppercase tracking-wider">
-              Almost Done
+              Ready to Launch
             </span>
           </div>
           <h2 className="mt-1 text-lg font-bold text-white">
-            Run a 1-click test, then choose when to go live
+            Run a 1-click test, then start automating
           </h2>
           <p className="mt-1 text-xs text-slate-400">
-            Test how InstaFlow responds to a comment right now without touching real followers.
+            Targeting:{" "}
+            <strong className="text-slate-200">{targetMediaLabel}</strong>. Test how
+            InstaFlow responds right now before going live.
           </p>
 
           <div className="mt-5 space-y-4">

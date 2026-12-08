@@ -34,6 +34,7 @@ import type {
   Contact,
   CreateRuleInput,
   OverviewStats,
+  PlatformOAuthSettings,
   PublicSettings,
   TriggerType,
   UserPlan,
@@ -79,6 +80,14 @@ export default function App() {
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [settings, setSettings] = useState<PublicSettings | null>(null);
   const [customers, setCustomers] = useState<AdminCustomerSummary[]>([]);
+  const [platformOAuth, setPlatformOAuth] = useState<PlatformOAuthSettings | null>(null);
+  const [platformForm, setPlatformForm] = useState({
+    metaAppId: "",
+    metaAppSecret: "",
+    metaVerifyToken: "",
+  });
+  const [platformNotice, setPlatformNotice] = useState<string | null>(null);
+  const [savingPlatform, setSavingPlatform] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -136,8 +145,17 @@ export default function App() {
         }));
 
         if (activeUser.role === "admin") {
-          const adminRes = await api.listCustomers();
+          const [adminRes, platformRes] = await Promise.all([
+            api.listCustomers(),
+            api.getPlatformOAuth(),
+          ]);
           setCustomers(adminRes.customers);
+          setPlatformOAuth(platformRes);
+          setPlatformForm((prev) => ({
+            ...prev,
+            metaAppId: platformRes.metaAppId,
+            metaVerifyToken: platformRes.metaVerifyToken,
+          }));
         }
       } catch (err) {
         setBannerError(
@@ -435,6 +453,7 @@ export default function App() {
           {/* QUICK SETUP WIZARD TAB */}
           {tab === "setup" && settings && (
             <QuickSetupWizard
+              user={user}
               settings={settings}
               onUpdated={() => loadAll(user)}
               onFinishToOverview={() => setTab("overview")}
@@ -765,7 +784,7 @@ export default function App() {
 
           {/* SIMULATOR TAB */}
           {tab === "simulator" && (
-            <SimulatorPanel onSimulated={() => void loadAll(user)} />
+            <SimulatorPanel rules={rules} onSimulated={() => void loadAll(user)} />
           )}
 
           {/* LOGS TAB */}
@@ -1026,22 +1045,53 @@ export default function App() {
                     </select>
                   </div>
 
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-300">
-                      Instagram Access Token{" "}
-                      <span className="text-slate-500">
-                        ({settings?.igAccessTokenConfigured ? "Connected" : "Not set"})
+                  <div className="flex flex-col justify-between rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+                    <div className="text-xs font-medium text-slate-300">
+                      Instagram Account
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs text-slate-400">
+                        {settings?.igAccessTokenConfigured
+                          ? `Connected @${settings.igUsername || "instagram"}`
+                          : "Not connected yet"}
                       </span>
-                    </label>
-                    <input
-                      type="password"
-                      value={settingsForm.igAccessToken}
-                      onChange={(e) =>
-                        setSettingsForm((p) => ({ ...p, igAccessToken: e.target.value }))
-                      }
-                      placeholder="Paste new token to update"
-                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                    />
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const { url } = await api.startInstagramOAuth();
+                              window.location.href = url;
+                            } catch (err) {
+                              setSettingsNotice(
+                                err instanceof Error
+                                  ? err.message
+                                  : "Could not start Login with Instagram"
+                              );
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-amber-500 via-fuchsia-600 to-violet-600 px-3 py-1.5 text-xs font-semibold text-white"
+                        >
+                          <Instagram className="h-3.5 w-3.5" />
+                          {settings?.igAccessTokenConfigured
+                            ? "Switch Account"
+                            : "Login with Instagram"}
+                        </button>
+                        {settings?.igAccessTokenConfigured && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await api.disconnectInstagram();
+                              await loadAll(user);
+                              setSettingsNotice("Instagram account disconnected.");
+                            }}
+                            className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 hover:text-rose-300"
+                          >
+                            Disconnect
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -1082,7 +1132,7 @@ export default function App() {
                         </div>
                       </div>
 
-                      <div className="grid gap-4 sm:grid-cols-3">
+                      <div className="grid gap-4 sm:grid-cols-2">
                         <div>
                           <label className="mb-1 block text-xs font-medium text-slate-300">
                             IG Account ID
@@ -1097,6 +1147,23 @@ export default function App() {
                             }
                             placeholder="Auto-detected"
                             className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-xs font-medium text-slate-300">
+                            Manual Access Token (optional fallback)
+                          </label>
+                          <input
+                            type="password"
+                            value={settingsForm.igAccessToken}
+                            onChange={(e) =>
+                              setSettingsForm((p) => ({
+                                ...p,
+                                igAccessToken: e.target.value,
+                              }))
+                            }
+                            placeholder="Only if not using Login with Instagram"
+                            className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
                           />
                         </div>
                         <div>
@@ -1160,7 +1227,124 @@ export default function App() {
 
           {/* SAAS OWNER ADMIN TAB */}
           {tab === "admin" && user.role === "admin" && (
-            <div className="space-y-4">
+            <div className="space-y-6">
+              <div className="rounded-2xl border border-amber-500/30 bg-slate-900/70 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-semibold text-white">
+                      1-Click &ldquo;Login with Instagram&rdquo; Platform Setup (Owner Only)
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-400">
+                      Save your Meta Instagram App credentials once here so every customer
+                      simply clicks <strong>Login with Instagram</strong>—no tokens needed.
+                    </p>
+                  </div>
+                  <span
+                    className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                      settings?.oauthAvailable
+                        ? "bg-emerald-500/15 text-emerald-300"
+                        : "bg-amber-500/15 text-amber-300"
+                    }`}
+                  >
+                    {settings?.oauthAvailable ? "OAuth Active" : "Setup Required"}
+                  </span>
+                </div>
+
+                {platformNotice && (
+                  <div className="mt-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                    {platformNotice}
+                  </div>
+                )}
+
+                {platformOAuth && (
+                  <div className="mt-4 grid gap-3 rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-[11px] sm:grid-cols-2">
+                    <div>
+                      <span className="text-slate-400">OAuth Redirect URI (Meta App):</span>
+                      <code className="mt-1 block truncate text-fuchsia-300">
+                        {platformOAuth.oauthRedirectUri}
+                      </code>
+                    </div>
+                    <div>
+                      <span className="text-slate-400">Shared Webhook URL (Meta App):</span>
+                      <code className="mt-1 block truncate text-amber-300">
+                        {platformOAuth.sharedWebhookUrl}
+                      </code>
+                    </div>
+                  </div>
+                )}
+
+                <div className="mt-4 grid gap-3 sm:grid-cols-3">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-300">
+                      Instagram App ID
+                    </label>
+                    <input
+                      value={platformForm.metaAppId}
+                      onChange={(e) =>
+                        setPlatformForm((p) => ({ ...p, metaAppId: e.target.value }))
+                      }
+                      placeholder="123456789012345"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-300">
+                      Instagram App Secret{" "}
+                      <span className="text-slate-500">
+                        ({platformOAuth?.metaAppSecretConfigured ? "Saved" : "Not set"})
+                      </span>
+                    </label>
+                    <input
+                      type="password"
+                      value={platformForm.metaAppSecret}
+                      onChange={(e) =>
+                        setPlatformForm((p) => ({ ...p, metaAppSecret: e.target.value }))
+                      }
+                      placeholder="Leave blank to keep saved"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-300">
+                      Shared Webhook Verify Token
+                    </label>
+                    <input
+                      value={platformForm.metaVerifyToken}
+                      onChange={(e) =>
+                        setPlatformForm((p) => ({ ...p, metaVerifyToken: e.target.value }))
+                      }
+                      placeholder="instaflow_verify_token"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={savingPlatform}
+                  onClick={async () => {
+                    setSavingPlatform(true);
+                    setPlatformNotice(null);
+                    try {
+                      const updated = await api.updatePlatformOAuth(platformForm);
+                      setPlatformOAuth(updated);
+                      setPlatformForm((p) => ({ ...p, metaAppSecret: "" }));
+                      setPlatformNotice("Platform Instagram Login settings saved!");
+                      await loadAll(user);
+                    } catch (err) {
+                      setPlatformNotice(
+                        err instanceof Error ? err.message : "Failed to save"
+                      );
+                    } finally {
+                      setSavingPlatform(false);
+                    }
+                  }}
+                  className="mt-4 rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:brightness-110 disabled:opacity-60"
+                >
+                  {savingPlatform ? "Saving..." : "Save Platform Instagram App"}
+                </button>
+              </div>
+
               <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
                 <h2 className="text-base font-semibold text-white">
                   Customer Accounts ({customers.length})

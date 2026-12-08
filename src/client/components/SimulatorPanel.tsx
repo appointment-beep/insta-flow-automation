@@ -1,9 +1,10 @@
 import { useState, type FormEvent } from "react";
 import { Play, Sparkles, CheckCircle2, AlertTriangle, Clock } from "lucide-react";
-import type { AutomationLog, TriggerType } from "../../shared/types";
+import type { AutomationLog, AutomationRule, TriggerType } from "../../shared/types";
 import { api } from "../api";
 
 interface SimulatorPanelProps {
+  rules?: AutomationRule[];
   onSimulated: () => void;
 }
 
@@ -39,7 +40,7 @@ const PRESETS: Array<{
   },
 ];
 
-export function SimulatorPanel({ onSimulated }: SimulatorPanelProps) {
+export function SimulatorPanel({ rules = [], onSimulated }: SimulatorPanelProps) {
   const [eventType, setEventType] = useState<TriggerType>("comment");
   const [username, setUsername] = useState("maya_design");
   const [text, setText] = useState("Can you send me the guide please?");
@@ -48,6 +49,10 @@ export function SimulatorPanel({ onSimulated }: SimulatorPanelProps) {
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<AutomationLog | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const specificMediaRules = rules.filter(
+    (r) => r.triggerType === "comment" && r.targetMediaId && r.targetMediaId !== "*"
+  );
 
   async function handleRun(e?: FormEvent) {
     e?.preventDefault();
@@ -135,9 +140,25 @@ export function SimulatorPanel({ onSimulated }: SimulatorPanelProps) {
 
         {eventType === "comment" && (
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-300">
-              Target Post / Reel Media ID
-            </label>
+            <div className="mb-1 flex items-center justify-between">
+              <label className="text-xs font-medium text-slate-300">
+                Target Post / Reel Media ID
+              </label>
+              {specificMediaRules.length > 0 && (
+                <select
+                  value={mediaId}
+                  onChange={(e) => setMediaId(e.target.value)}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-fuchsia-300"
+                >
+                  <option value="17999999999999999">Any / Generic Post</option>
+                  {specificMediaRules.map((r) => (
+                    <option key={r.id} value={r.targetMediaId!}>
+                      {r.targetMediaLabel} ({r.targetMediaId})
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
             <input
               value={mediaId}
               onChange={(e) => setMediaId(e.target.value)}

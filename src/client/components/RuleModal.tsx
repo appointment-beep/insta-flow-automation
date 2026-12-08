@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { X, Plus, Sparkles, MessageCircle, Send, Link2 } from "lucide-react";
 import type {
   AutomationRule,
@@ -6,7 +6,7 @@ import type {
   MatchMode,
   TriggerType,
 } from "../../shared/types";
-import { api } from "../api";
+import { MediaPicker } from "./MediaPicker";
 
 interface RuleModalProps {
   initialRule: AutomationRule | null;
@@ -54,23 +54,6 @@ export function RuleModal({ initialRule, onClose, onSave }: RuleModalProps) {
   const [isActive, setIsActive] = useState(initialRule?.isActive ?? true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [mediaOptions, setMediaOptions] = useState<
-    Array<{ id: string; caption?: string; media_type?: string }>
-  >([]);
-
-  useEffect(() => {
-    if (triggerType !== "comment") return;
-    api
-      .fetchMedia()
-      .then((res) => {
-        if (res.connected && res.media.length > 0) {
-          setMediaOptions(res.media);
-        }
-      })
-      .catch(() => {
-        // Ignore if Instagram account isn't connected yet
-      });
-  }, [triggerType]);
 
   const previewText = dmMessage
     .replace(/\{\{\s*username\s*\}\}/gi, "alex_creator")
@@ -220,57 +203,14 @@ export function RuleModal({ initialRule, onClose, onSave }: RuleModalProps) {
             </div>
 
             {triggerType === "comment" && (
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                    Which Post / Reel?
-                  </label>
-                  {mediaOptions.length > 0 ? (
-                    <select
-                      value={targetMediaId}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setTargetMediaId(val);
-                        if (val === "*") {
-                          setTargetMediaLabel("Any Post / Reel");
-                        } else {
-                          const found = mediaOptions.find((m) => m.id === val);
-                          setTargetMediaLabel(
-                            found?.caption?.slice(0, 36) || `Post ${val.slice(-6)}`
-                          );
-                        }
-                      }}
-                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white outline-none focus:border-fuchsia-500"
-                    >
-                      <option value="*">Any Post or Reel (*)</option>
-                      {mediaOptions.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.media_type || "POST"}:{" "}
-                          {m.caption ? m.caption.slice(0, 42) : m.id}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      value={targetMediaId}
-                      onChange={(e) => setTargetMediaId(e.target.value)}
-                      placeholder="* (Any Post / Reel)"
-                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 font-mono text-xs text-white outline-none focus:border-fuchsia-500"
-                    />
-                  )}
-                </div>
-                <div>
-                  <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                    Post Label
-                  </label>
-                  <input
-                    value={targetMediaLabel}
-                    onChange={(e) => setTargetMediaLabel(e.target.value)}
-                    placeholder="Any Post / Reel"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white outline-none focus:border-fuchsia-500"
-                  />
-                </div>
-              </div>
+              <MediaPicker
+                targetMediaId={targetMediaId}
+                targetMediaLabel={targetMediaLabel}
+                onChange={(id, label) => {
+                  setTargetMediaId(id);
+                  setTargetMediaLabel(label);
+                }}
+              />
             )}
 
             {matchMode !== "any" && (

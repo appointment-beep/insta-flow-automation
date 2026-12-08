@@ -1034,9 +1034,10 @@ export function resolveUserRuntimeConfig(
 }
 
 export function toPublicSettings(
-  env: WorkerEnv,
+  _env: WorkerEnv,
   user: AuthUser,
-  cfg: RuntimeConfig
+  cfg: RuntimeConfig,
+  oauthAvailable: boolean
 ): PublicSettings {
   const token = cfg.metaVerifyToken;
   const preview =
@@ -1049,10 +1050,73 @@ export function toPublicSettings(
     metaVerifyTokenPreview: preview,
     metaAppSecretConfigured: Boolean(cfg.metaAppSecret),
     igAccessTokenConfigured: Boolean(cfg.igAccessToken),
-    oauthAvailable: Boolean(env.META_APP_ID && env.META_APP_SECRET),
+    oauthAvailable,
     onboardingCompleted: cfg.onboardingCompleted,
     webhookKey: user.webhookKey,
     webhookPath: `/api/webhooks/instagram/${user.webhookKey}`,
     sharedWebhookPath: "/api/webhooks/instagram",
   };
+}
+
+// ==========================================
+// Platform-Level Meta OAuth Settings (Admin)
+// ==========================================
+
+export interface PlatformOAuthConfig {
+  appId: string;
+  appSecret: string;
+  verifyToken: string;
+}
+
+export async function getPlatformOAuthConfig(
+  db: D1Database,
+  env: WorkerEnv
+): Promise<PlatformOAuthConfig> {
+  const { results } = await db
+    .prepare("SELECT key, value FROM app_settings")
+    .all<{ key: string; value: string }>();
+  const map: Record<string, string> = {};
+  for (const row of results) {
+    map[row.key] = row.value;
+  }
+
+  return {
+    appId: env.META_APP_ID || map.platform_meta_app_id || "",
+    appSecret: env.META_APP_SECRET || map.platform_meta_app_secret || "",
+    verifyToken:
+      env.META_VERIFY_TOKEN || map.platform_meta_verify_token || "instaflow_verify_token",
+  };
+}
+
+export async function setPlatformOAuthConfig(
+  db: D1Database,
+  entries: {
+    metaAppId?: string;
+    metaAppSecret?: string;
+    metaVerifyToken?: string;
+  }
+): Promise<void> {
+  const now = new Date().toISOString();
+  const pairs: Array<[string, string]> = [];
+  if (entries.metaAppId !== undefined) {
+    pairs.push(["platform_meta_app_id", entries.metaAppId.trim()]);
+  }
+  if (entries.metaAppSecret?.trim()) {
+    pairs.push(["platform_meta_app_secret", entries.metaAppSecret.trim()]);
+  }
+  if (entries.metaVerifyToken?.trim()) {
+    pairs.push(["platform_meta_verify_token", entries.metaVerifyToken.trim()]);
+  }
+
+  if (pairs.length === 0) return;
+  await db.batch(
+    pairs.map(([k, v]) =>
+      db
+        .prepare(
+          `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+        )
+        .bind(k, v, now)
+    )
+  );
 }

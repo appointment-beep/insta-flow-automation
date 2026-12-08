@@ -116,7 +116,6 @@ export async function sendInstagramDm(
 
 /**
  * Tests the configured Instagram Access Token & auto-discovers Account ID + username.
- * Supports both Instagram Login tokens (`IG...`) and Facebook Graph tokens (`EAA...`).
  */
 export async function verifyInstagramConnection(config: MetaApiConfig): Promise<{
   id: string;
@@ -154,13 +153,17 @@ export async function verifyInstagramConnection(config: MetaApiConfig): Promise<
 }
 
 /**
- * Fetches recent Instagram posts/reels so users can pick a post visually in the Rule Editor.
+ * Fetches recent Instagram Reels & Posts with thumbnails and product types
+ * so customers can visually select a specific Reel or Post to automate.
  */
 export async function fetchInstagramMedia(config: MetaApiConfig): Promise<
   Array<{
     id: string;
     caption?: string;
     media_type?: string;
+    media_product_type?: string;
+    thumbnail_url?: string;
+    media_url?: string;
     permalink?: string;
     timestamp?: string;
   }>
@@ -169,7 +172,7 @@ export async function fetchInstagramMedia(config: MetaApiConfig): Promise<
   const node = config.igAccountId || "me";
   const url = `${origin}/${config.apiVersion}/${encodeURIComponent(
     node
-  )}/media?fields=id,caption,media_type,permalink,timestamp&limit=12`;
+  )}/media?fields=id,caption,media_type,media_product_type,thumbnail_url,media_url,permalink,timestamp&limit=24`;
 
   const res = await fetch(url, {
     headers: {
@@ -182,6 +185,9 @@ export async function fetchInstagramMedia(config: MetaApiConfig): Promise<
       id: string;
       caption?: string;
       media_type?: string;
+      media_product_type?: string;
+      thumbnail_url?: string;
+      media_url?: string;
       permalink?: string;
       timestamp?: string;
     }>;
@@ -191,7 +197,27 @@ export async function fetchInstagramMedia(config: MetaApiConfig): Promise<
 }
 
 /**
- * Exchanges an Instagram OAuth authorization code for a short-lived and long-lived token.
+ * Subscribes a newly logged-in Instagram account to comments & messages webhooks automatically.
+ */
+export async function subscribeInstagramWebhooks(config: MetaApiConfig): Promise<boolean> {
+  const origin = resolveGraphOrigin(config.accessToken);
+  const node = config.igAccountId || "me";
+  const url = `${origin}/${config.apiVersion}/${encodeURIComponent(
+    node
+  )}/subscribed_apps?subscribed_fields=comments,messages`;
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${config.accessToken}`,
+    },
+  });
+
+  return res.ok;
+}
+
+/**
+ * Exchanges an Instagram OAuth authorization code for a short-lived and 60-day long-lived token.
  */
 export async function exchangeInstagramOAuthCode(params: {
   clientId: string;
@@ -217,7 +243,6 @@ export async function exchangeInstagramOAuthCode(params: {
     user_id: string | number;
   }>(shortRes);
 
-  // Attempt exchange for 60-day long-lived token
   const longUrl = new URL("https://graph.instagram.com/access_token");
   longUrl.searchParams.set("grant_type", "ig_exchange_token");
   longUrl.searchParams.set("client_secret", params.clientSecret);

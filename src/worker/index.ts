@@ -17,6 +17,7 @@ import {
   findAnyUserByVerifyToken,
   findUserByIgAccountId,
   getOverviewStats,
+  getPlatformOAuthConfig,
   getRuleById,
   getUserBySessionToken,
   getUserByWebhookKey,
@@ -27,6 +28,7 @@ import {
   listLogs,
   listRules,
   resolveUserRuntimeConfig,
+  setPlatformOAuthConfig,
   setUserSettings,
   toPublicSettings,
   updateCustomerAccount,
@@ -36,6 +38,7 @@ import {
 import {
   exchangeInstagramOAuthCode,
   fetchInstagramMedia,
+  subscribeInstagramWebhooks,
   verifyInstagramConnection,
 } from "./lib/instagram";
 import { parseMetaWebhookEvents, processIncomingEvent } from "./lib/processor";
@@ -273,8 +276,8 @@ app.get("/api/webhooks/instagram", async (c) => {
   const token = c.req.query("hub.verify_token") ?? "";
   const challenge = c.req.query("hub.challenge") ?? "";
 
-  const globalToken = c.env.META_VERIFY_TOKEN || "instaflow_verify_token";
-  const matchesGlobal = timingSafeEqualStrings(token, globalToken);
+  const platformOAuth = await getPlatformOAuthConfig(c.env.DB, c.env);
+  const matchesGlobal = timingSafeEqualStrings(token, platformOAuth.verifyToken);
   const matchesCustomer = matchesGlobal
     ? true
     : await findAnyUserByVerifyToken(c.env.DB, token);
@@ -289,9 +292,14 @@ app.get("/api/webhooks/instagram", async (c) => {
 app.post("/api/webhooks/instagram", async (c) => {
   const rawBody = await c.req.text();
   const signature = c.req.header("x-hub-signature-256") ?? null;
+  const platformOAuth = await getPlatformOAuthConfig(c.env.DB, c.env);
 
-  if (c.env.META_APP_SECRET) {
-    const validSig = await verifyMetaSignature(rawBody, signature, c.env.META_APP_SECRET);
+  if (platformOAuth.appSecret) {
+    const validSig = await verifyMetaSignature(
+      rawBody,
+      signature,
+      platformOAuth.appSecret
+    );
     if (!validSig) {
       return c.json({ error: "Invalid signature" }, 401);
     }
@@ -359,7 +367,8 @@ app.get("/api/oauth/instagram/callback", async (c) => {
     return c.redirect("/?oauth_error=Session+expired.+Please+log+in+again.");
   }
 
-  if (!c.env.META_APP_ID || !c.env.META_APP_SECRET) {
+  const platformOAuth = await getPlatformOAuthConfig(c.env.DB, c.env);
+  if (!platformOAuth.appId || !platformOAuth.appSecret) {
     return c.redirect("/?oauth_error=Platform+OAuth+is+not+configured");
   }
 
@@ -367,23 +376,33 @@ app.get("/api/oauth/instagram/callback", async (c) => {
     const origin = new URL(c.req.url).origin;
     const redirectUri = `${origin}/api/oauth/instagram/callback`;
     const exchanged = await exchangeInstagramOAuthCode({
-      clientId: c.env.META_APP_ID,
-      clientSecret: c.env.META_APP_SECRET,
+      clientId: platformOAuth.appId,
+      clientSecret: platformOAuth.appSecret,
       redirectUri,
       code,
     });
 
+    const apiVersion = c.env.META_GRAPH_API_VERSION || "v22.0";
     const profile = await verifyInstagramConnection({
       accessToken: exchanged.accessToken,
-      apiVersion: c.env.META_GRAPH_API_VERSION || "v22.0",
+      apiVersion,
       igAccountId: exchanged.userId,
     });
 
+    const igAccountId = profile.id || exchanged.userId;
+
     await setUserSettings(c.env.DB, user.id, {
       ig_access_token: exchanged.accessToken,
-      ig_account_id: profile.id || exchanged.userId,
+      ig_account_id: igAccountId,
       ...(profile.username ? { ig_username: profile.username } : {}),
     });
+
+    // Subscribe customer IG account to comments & messages webhooks automatically
+    await subscribeInstagramWebhooks({
+      accessToken: exchanged.accessToken,
+      apiVersion,
+      igAccountId,
+    }).catch(() => false);
 
     return c.redirect("/?connected=1");
   } catch (err) {
@@ -419,11 +438,14 @@ app.use("/api/*", async (c, next) => {
 
 app.get("/api/oauth/instagram/start", async (c) => {
   const user = c.get("user");
-  if (!c.env.META_APP_ID || !c.env.META_APP_SECRET) {
+  const platformOAuth = await getPlatformOAuthConfig(c.env.DB, c.env);
+  if (!platformOAuth.appId || !platformOAuth.appSecret) {
     return c.json(
       {
         error:
-          "1-click Meta OAuth is not enabled on this server yet. Use Quick Paste Token below.",
+          user.role === "admin"
+            ? "Finish the 1-time Meta App ID & Secret setup in the Customers (Owner) tab to activate Login with Instagram for all users."
+            : "Login with Instagram is being activated by the platform owner. You can test automations in Safe Test Mode right now.",
       },
       400
     );
@@ -434,7 +456,7 @@ app.get("/api/oauth/instagram/start", async (c) => {
   const authUrl = new URL("https://www.instagram.com/oauth/authorize");
   authUrl.searchParams.set("enable_fb_login", "0");
   authUrl.searchParams.set("force_authentication", "1");
-  authUrl.searchParams.set("client_id", c.env.META_APP_ID);
+  authUrl.searchParams.set("client_id", platformOAuth.appId);
   authUrl.searchParams.set("redirect_uri", redirectUri);
   authUrl.searchParams.set("response_type", "code");
   authUrl.searchParams.set(
@@ -444,6 +466,17 @@ app.get("/api/oauth/instagram/start", async (c) => {
   authUrl.searchParams.set("state", user.id);
 
   return c.json({ url: authUrl.toString() });
+});
+
+app.post("/api/instagram/disconnect", async (c) => {
+  const user = c.get("user");
+  await setUserSettings(c.env.DB, user.id, {
+    ig_access_token: "",
+    ig_account_id: "",
+    ig_username: "",
+    automation_mode: "dry_run",
+  });
+  return c.json({ ok: true });
 });
 
 /**
@@ -495,6 +528,8 @@ app.post("/api/onboarding/complete", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     goLive?: boolean;
     ctaUrl?: string;
+    targetMediaId?: string;
+    targetMediaLabel?: string;
   };
 
   const updates: Record<string, string> = {
@@ -506,19 +541,34 @@ app.post("/api/onboarding/complete", async (c) => {
 
   await setUserSettings(c.env.DB, user.id, updates);
 
-  if (body.ctaUrl?.trim()) {
-    const rules = await listRules(c.env.DB, user.id);
-    if (rules[0]) {
-      await updateRule(c.env.DB, user.id, rules[0].id, {
-        dmCtaUrl: body.ctaUrl.trim(),
-        isActive: true,
-      });
-    }
+  const rules = await listRules(c.env.DB, user.id);
+  const firstCommentRule = rules.find((r) => r.triggerType === "comment") || rules[0];
+  if (firstCommentRule && (body.ctaUrl?.trim() || body.targetMediaId !== undefined)) {
+    await updateRule(c.env.DB, user.id, firstCommentRule.id, {
+      ...(body.ctaUrl?.trim() ? { dmCtaUrl: body.ctaUrl.trim() } : {}),
+      ...(body.targetMediaId !== undefined
+        ? {
+            targetMediaId: body.targetMediaId.trim() || "*",
+            targetMediaLabel: body.targetMediaLabel?.trim() || "Any Post / Reel",
+          }
+        : {}),
+      isActive: true,
+    });
   }
 
-  const settings = await getUserSettingsMap(c.env.DB, user.id);
+  const [settings, platformOAuth] = await Promise.all([
+    getUserSettingsMap(c.env.DB, user.id),
+    getPlatformOAuthConfig(c.env.DB, c.env),
+  ]);
   const cfg = resolveUserRuntimeConfig(c.env, settings);
-  return c.json(toPublicSettings(c.env, user, cfg));
+  return c.json(
+    toPublicSettings(
+      c.env,
+      user,
+      cfg,
+      Boolean(platformOAuth.appId && platformOAuth.appSecret)
+    )
+  );
 });
 
 app.get("/api/stats", async (c) => {
@@ -666,9 +716,19 @@ app.post("/api/simulate", async (c) => {
 
 app.get("/api/settings", async (c) => {
   const user = c.get("user");
-  const dbSettings = await getUserSettingsMap(c.env.DB, user.id);
+  const [dbSettings, platformOAuth] = await Promise.all([
+    getUserSettingsMap(c.env.DB, user.id),
+    getPlatformOAuthConfig(c.env.DB, c.env),
+  ]);
   const cfg = resolveUserRuntimeConfig(c.env, dbSettings);
-  return c.json(toPublicSettings(c.env, user, cfg));
+  return c.json(
+    toPublicSettings(
+      c.env,
+      user,
+      cfg,
+      Boolean(platformOAuth.appId && platformOAuth.appSecret)
+    )
+  );
 });
 
 app.put("/api/settings", async (c) => {
@@ -701,10 +761,20 @@ app.put("/api/settings", async (c) => {
   }
 
   await setUserSettings(c.env.DB, user.id, updates);
-  const dbSettings = await getUserSettingsMap(c.env.DB, user.id);
+  const [dbSettings, platformOAuth] = await Promise.all([
+    getUserSettingsMap(c.env.DB, user.id),
+    getPlatformOAuthConfig(c.env.DB, c.env),
+  ]);
   const cfg = resolveUserRuntimeConfig(c.env, dbSettings);
 
-  return c.json(toPublicSettings(c.env, user, cfg));
+  return c.json(
+    toPublicSettings(
+      c.env,
+      user,
+      cfg,
+      Boolean(platformOAuth.appId && platformOAuth.appSecret)
+    )
+  );
 });
 
 app.post("/api/instagram/test", async (c) => {
@@ -798,6 +868,47 @@ app.patch("/api/admin/customers/:id", async (c) => {
     return c.json({ error: "Customer not found" }, 404);
   }
   return c.json({ customer: updated });
+});
+
+app.get("/api/admin/platform-oauth", async (c) => {
+  const user = c.get("user");
+  if (user.role !== "admin") {
+    return c.json({ error: "Admin access required" }, 403);
+  }
+  const cfg = await getPlatformOAuthConfig(c.env.DB, c.env);
+  const origin = new URL(c.req.url).origin;
+  return c.json({
+    metaAppId: cfg.appId,
+    metaAppSecretConfigured: Boolean(cfg.appSecret),
+    metaVerifyToken: cfg.verifyToken,
+    oauthRedirectUri: `${origin}/api/oauth/instagram/callback`,
+    sharedWebhookUrl: `${origin}/api/webhooks/instagram`,
+  });
+});
+
+app.put("/api/admin/platform-oauth", async (c) => {
+  const user = c.get("user");
+  if (user.role !== "admin") {
+    return c.json({ error: "Admin access required" }, 403);
+  }
+  const body = (await c.req.json().catch(() => null)) as {
+    metaAppId?: string;
+    metaAppSecret?: string;
+    metaVerifyToken?: string;
+  } | null;
+  if (!body) {
+    return c.json({ error: "Invalid payload" }, 400);
+  }
+  await setPlatformOAuthConfig(c.env.DB, body);
+  const cfg = await getPlatformOAuthConfig(c.env.DB, c.env);
+  const origin = new URL(c.req.url).origin;
+  return c.json({
+    metaAppId: cfg.appId,
+    metaAppSecretConfigured: Boolean(cfg.appSecret),
+    metaVerifyToken: cfg.verifyToken,
+    oauthRedirectUri: `${origin}/api/oauth/instagram/callback`,
+    sharedWebhookUrl: `${origin}/api/webhooks/instagram`,
+  });
 });
 
 app.notFound((c) => {

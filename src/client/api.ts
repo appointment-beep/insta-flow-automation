@@ -5,7 +5,9 @@ import type {
   AutomationRule,
   Contact,
   CreateRuleInput,
+  InstagramMediaItem,
   OverviewStats,
+  PlatformOAuthSettings,
   PublicSettings,
   TriggerType,
   UserPlan,
@@ -111,6 +113,8 @@ export const api = {
     }),
 
   startInstagramOAuth: () => apiFetch<{ url: string }>("/api/oauth/instagram/start"),
+  disconnectInstagram: () =>
+    apiFetch<{ ok: boolean }>("/api/instagram/disconnect", { method: "POST" }),
   quickConnectInstagram: (payload: { accessToken: string; igAccountId?: string }) =>
     apiFetch<{ ok: boolean; account: { id: string; username?: string; name?: string } }>(
       "/api/instagram/quick-connect",
@@ -119,7 +123,12 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
-  completeOnboarding: (payload: { goLive?: boolean; ctaUrl?: string }) =>
+  completeOnboarding: (payload: {
+    goLive?: boolean;
+    ctaUrl?: string;
+    targetMediaId?: string;
+    targetMediaLabel?: string;
+  }) =>
     apiFetch<PublicSettings>("/api/onboarding/complete", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -131,7 +140,7 @@ export const api = {
     ),
   fetchMedia: () =>
     apiFetch<{
-      media: Array<{ id: string; caption?: string; media_type?: string; permalink?: string }>;
+      media: InstagramMediaItem[];
       connected: boolean;
     }>("/api/instagram/media"),
 
@@ -141,5 +150,16 @@ export const api = {
     apiFetch<{ customer: AuthUser }>(`/api/admin/customers/${id}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
+    }),
+  getPlatformOAuth: () =>
+    apiFetch<PlatformOAuthSettings>("/api/admin/platform-oauth"),
+  updatePlatformOAuth: (payload: {
+    metaAppId?: string;
+    metaAppSecret?: string;
+    metaVerifyToken?: string;
+  }) =>
+    apiFetch<PlatformOAuthSettings>("/api/admin/platform-oauth", {
+      method: "PUT",
+      body: JSON.stringify(payload),
     }),
 };
