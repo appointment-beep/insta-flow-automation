@@ -281,8 +281,11 @@ export function QuickSetupWizard({
                   </button>
                 </div>
                 <p className="mt-1 text-[11px] text-slate-400">
-                  Only you (the SaaS owner) enter your Meta App ID &amp; Secret once here so
-                  all your customers can log in with 1 click.
+                  Only you (the SaaS owner) enter the numeric{" "}
+                  <strong>Meta Developer App ID</strong> and{" "}
+                  <strong>App Secret</strong> from{" "}
+                  <code className="text-amber-200">developers.facebook.com</code> once (not
+                  your Instagram email/password).
                 </p>
 
                 {showAdminSetup && (
@@ -299,14 +302,14 @@ export function QuickSetupWizard({
                       <input
                         value={metaAppId}
                         onChange={(e) => setMetaAppId(e.target.value)}
-                        placeholder="Instagram App ID"
+                        placeholder="Numeric Meta App ID (e.g. 123456789012345)"
                         className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                       />
                       <input
                         type="password"
                         value={metaAppSecret}
                         onChange={(e) => setMetaAppSecret(e.target.value)}
-                        placeholder="Instagram App Secret"
+                        placeholder="Meta App Secret (from Meta Developer Portal)"
                         className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                       />
                     </div>

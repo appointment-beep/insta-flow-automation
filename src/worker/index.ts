@@ -899,6 +899,18 @@ app.put("/api/admin/platform-oauth", async (c) => {
   if (!body) {
     return c.json({ error: "Invalid payload" }, 400);
   }
+  if (body.metaAppId !== undefined) {
+    const trimmedId = body.metaAppId.trim();
+    if (trimmedId && !/^\d{6,30}$/.test(trimmedId)) {
+      return c.json(
+        {
+          error:
+            "Instagram / Meta App ID must be the numeric ID from developers.facebook.com (not an email address).",
+        },
+        400
+      );
+    }
+  }
   await setPlatformOAuthConfig(c.env.DB, body);
   const cfg = await getPlatformOAuthConfig(c.env.DB, c.env);
   const origin = new URL(c.req.url).origin;

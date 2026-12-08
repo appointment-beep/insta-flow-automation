@@ -1276,7 +1276,7 @@ export default function App() {
                 <div className="mt-4 grid gap-3 sm:grid-cols-3">
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-300">
-                      Instagram App ID
+                      Meta Developer App ID (numeric)
                     </label>
                     <input
                       value={platformForm.metaAppId}
@@ -1289,7 +1289,7 @@ export default function App() {
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-300">
-                      Instagram App Secret{" "}
+                      Meta Developer App Secret{" "}
                       <span className="text-slate-500">
                         ({platformOAuth?.metaAppSecretConfigured ? "Saved" : "Not set"})
                       </span>
@@ -1300,7 +1300,7 @@ export default function App() {
                       onChange={(e) =>
                         setPlatformForm((p) => ({ ...p, metaAppSecret: e.target.value }))
                       }
-                      placeholder="Leave blank to keep saved"
+                      placeholder="32-char secret from Meta Portal"
                       className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
                     />
                   </div>
