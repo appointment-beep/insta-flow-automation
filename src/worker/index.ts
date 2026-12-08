@@ -39,6 +39,7 @@ import {
   exchangeInstagramOAuthCode,
   exchangeUnifiedOAuthCode,
   fetchInstagramMedia,
+  resolveTargetMediaReference,
   subscribeInstagramWebhooks,
   verifyInstagramConnection,
 } from "./lib/instagram";
@@ -322,7 +323,16 @@ app.post("/api/webhooks/instagram", async (c) => {
     for (const event of events) {
       if (!event.entryId) continue;
       const tenant = await findUserByIgAccountId(c.env.DB, event.entryId);
-      if (!tenant) continue;
+      if (!tenant) {
+        console.log(
+          JSON.stringify({
+            message: "webhook event ignored: no matching customer for ig_account_id",
+            entryId: event.entryId,
+            eventType: event.eventType,
+          })
+        );
+        continue;
+      }
       if (event.igUserId === event.entryId) continue;
 
       const settings = await getUserSettingsMap(c.env.DB, tenant.id);
@@ -336,6 +346,13 @@ app.post("/api/webhooks/instagram", async (c) => {
       });
     }
   };
+
+  console.log(
+    JSON.stringify({
+      message: "shared meta webhook received",
+      eventCount: events.length,
+    })
+  );
 
   try {
     c.executionCtx.waitUntil(runWork());
@@ -392,6 +409,12 @@ app.get("/api/oauth/instagram/callback", async (c) => {
         ig_account_id: unified.igAccountId,
         ...(unified.igUsername ? { ig_username: unified.igUsername } : {}),
       });
+
+      await subscribeInstagramWebhooks({
+        accessToken: unified.accessToken,
+        apiVersion,
+        igAccountId: unified.igAccountId,
+      }).catch(() => false);
 
       if (unified.pageId) {
         await fetch(
@@ -588,12 +611,24 @@ app.post("/api/onboarding/complete", async (c) => {
   const rules = await listRules(c.env.DB, user.id);
   const firstCommentRule = rules.find((r) => r.triggerType === "comment") || rules[0];
   if (firstCommentRule && (body.ctaUrl?.trim() || body.targetMediaId !== undefined)) {
+    const dbSettings = await getUserSettingsMap(c.env.DB, user.id);
+    const cfg = resolveUserRuntimeConfig(c.env, dbSettings);
+    const resolved = await resolveTargetMediaReference(
+      {
+        accessToken: cfg.igAccessToken,
+        apiVersion: cfg.metaGraphApiVersion,
+        igAccountId: cfg.igAccountId,
+      },
+      body.targetMediaId,
+      body.targetMediaLabel
+    );
+
     await updateRule(c.env.DB, user.id, firstCommentRule.id, {
       ...(body.ctaUrl?.trim() ? { dmCtaUrl: body.ctaUrl.trim() } : {}),
       ...(body.targetMediaId !== undefined
         ? {
-            targetMediaId: body.targetMediaId.trim() || "*",
-            targetMediaLabel: body.targetMediaLabel?.trim() || "Any Post / Reel",
+            targetMediaId: resolved.targetMediaId || "*",
+            targetMediaLabel: resolved.targetMediaLabel || "Any Post / Reel",
           }
         : {}),
       isActive: true,
@@ -633,7 +668,22 @@ app.post("/api/rules", async (c) => {
   if (!body || !body.name?.trim() || !body.dmMessage?.trim()) {
     return c.json({ error: "Rule name and DM message are required." }, 400);
   }
-  const rule = await createRule(c.env.DB, user.id, body);
+  const dbSettings = await getUserSettingsMap(c.env.DB, user.id);
+  const cfg = resolveUserRuntimeConfig(c.env, dbSettings);
+  const resolved = await resolveTargetMediaReference(
+    {
+      accessToken: cfg.igAccessToken,
+      apiVersion: cfg.metaGraphApiVersion,
+      igAccountId: cfg.igAccountId,
+    },
+    body.targetMediaId,
+    body.targetMediaLabel
+  );
+  const rule = await createRule(c.env.DB, user.id, {
+    ...body,
+    targetMediaId: resolved.targetMediaId,
+    targetMediaLabel: resolved.targetMediaLabel,
+  });
   return c.json({ rule }, 201);
 });
 
@@ -644,7 +694,26 @@ app.patch("/api/rules/:id", async (c) => {
   if (!patch) {
     return c.json({ error: "Invalid update body." }, 400);
   }
-  const updated = await updateRule(c.env.DB, user.id, id, patch);
+  let nextPatch = patch;
+  if (patch.targetMediaId !== undefined) {
+    const dbSettings = await getUserSettingsMap(c.env.DB, user.id);
+    const cfg = resolveUserRuntimeConfig(c.env, dbSettings);
+    const resolved = await resolveTargetMediaReference(
+      {
+        accessToken: cfg.igAccessToken,
+        apiVersion: cfg.metaGraphApiVersion,
+        igAccountId: cfg.igAccountId,
+      },
+      patch.targetMediaId,
+      patch.targetMediaLabel
+    );
+    nextPatch = {
+      ...patch,
+      targetMediaId: resolved.targetMediaId,
+      targetMediaLabel: resolved.targetMediaLabel,
+    };
+  }
+  const updated = await updateRule(c.env.DB, user.id, id, nextPatch);
   if (!updated) {
     return c.json({ error: "Rule not found." }, 404);
   }

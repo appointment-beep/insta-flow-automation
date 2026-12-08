@@ -197,15 +197,31 @@ export function MediaPicker({
               </label>
               <input
                 value={targetMediaId === "*" ? "" : targetMediaId}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  const urlMatch = raw.match(
+                    /instagram\.com\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i
+                  );
+                  if (urlMatch && media.length > 0) {
+                    const matched = media.find((m) =>
+                      m.permalink?.includes(`/${urlMatch[1]}`)
+                    );
+                    if (matched) {
+                      onChange(
+                        matched.id,
+                        matched.caption?.trim().slice(0, 38) || `Reel ${urlMatch[1]}`
+                      );
+                      return;
+                    }
+                  }
                   onChange(
-                    e.target.value,
+                    raw,
                     targetMediaLabel === "Any Post / Reel"
                       ? "Specific Reel / Post"
                       : targetMediaLabel
-                  )
-                }
-                placeholder="e.g. 17981234567890"
+                  );
+                }}
+                placeholder="Paste Reel/Post URL or select above"
                 className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-xs text-white outline-none focus:border-fuchsia-500"
               />
             </div>

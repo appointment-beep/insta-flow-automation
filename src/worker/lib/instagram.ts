@@ -123,6 +123,24 @@ export async function verifyInstagramConnection(config: MetaApiConfig): Promise<
   name?: string;
 }> {
   const origin = resolveGraphOrigin(config.accessToken);
+  if (!config.igAccountId && origin.includes("facebook.com")) {
+    const assignedRes = await fetch(
+      `https://graph.facebook.com/${config.apiVersion}/me/assigned_instagram_accounts?fields=id,username`,
+      { headers: { Authorization: `Bearer ${config.accessToken}` } }
+    );
+    if (assignedRes.ok) {
+      const assigned = (await assignedRes.json()) as {
+        data?: Array<{ id: string; username?: string }>;
+      };
+      if (assigned.data?.[0]?.id) {
+        return {
+          id: assigned.data[0].id,
+          username: assigned.data[0].username,
+        };
+      }
+    }
+  }
+
   const node = config.igAccountId || "me";
   const fields = origin.includes("instagram.com")
     ? "user_id,username,name"
@@ -257,7 +275,26 @@ export async function exchangeUnifiedOAuthCode(params: {
     }
   }
 
-  // Discover linked Facebook Page + Instagram Business Account
+  // 1. Unified Login (Business Integration System User) exposes authorized IG accounts here
+  const assignedUrl = `https://graph.facebook.com/${params.apiVersion}/me/assigned_instagram_accounts?fields=id,username`;
+  const assignedRes = await fetch(assignedUrl, {
+    headers: { Authorization: `Bearer ${userToken}` },
+  });
+  if (assignedRes.ok) {
+    const assignedData = (await assignedRes.json()) as {
+      data?: Array<{ id: string; username?: string }>;
+    };
+    const ig = assignedData.data?.[0];
+    if (ig?.id) {
+      return {
+        accessToken: userToken,
+        igAccountId: ig.id,
+        igUsername: ig.username,
+      };
+    }
+  }
+
+  // 2. Fallback: Discover linked Facebook Page + Instagram Business Account
   const accountsUrl = `https://graph.facebook.com/${params.apiVersion}/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name}&limit=20`;
   const accountsRes = await fetch(accountsUrl, {
     headers: { Authorization: `Bearer ${userToken}` },
@@ -299,6 +336,46 @@ export async function exchangeUnifiedOAuthCode(params: {
     igAccountId: meData.id,
     igUsername: meData.name,
   };
+}
+
+/**
+ * Resolves an Instagram Reel/Post URL (e.g. https://www.instagram.com/reel/CpvVDFpjW7x/)
+ * into the real numeric Instagram Media ID using the connected account's media list.
+ */
+export async function resolveTargetMediaReference(
+  config: MetaApiConfig,
+  rawTargetId: string | null | undefined,
+  rawLabel: string | undefined
+): Promise<{ targetMediaId: string | null; targetMediaLabel: string | undefined }> {
+  const trimmed = rawTargetId?.trim() || "";
+  if (!trimmed || trimmed === "*") {
+    return { targetMediaId: trimmed || null, targetMediaLabel: rawLabel };
+  }
+
+  const urlMatch = trimmed.match(/instagram\.com\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+  if (!urlMatch || !config.accessToken || !config.igAccountId) {
+    return { targetMediaId: trimmed, targetMediaLabel: rawLabel };
+  }
+
+  const shortcode = urlMatch[1];
+  try {
+    const items = await fetchInstagramMedia(config);
+    const matched = items.find((m) => m.permalink?.includes(`/${shortcode}`));
+    if (matched) {
+      const captionLabel = matched.caption?.trim().slice(0, 38);
+      return {
+        targetMediaId: matched.id,
+        targetMediaLabel:
+          rawLabel && rawLabel !== "Specific Reel / Post"
+            ? rawLabel
+            : captionLabel || `Reel ${shortcode}`,
+      };
+    }
+  } catch {
+    // Keep original if media fetch fails
+  }
+
+  return { targetMediaId: trimmed, targetMediaLabel: rawLabel };
 }
 
 /**
